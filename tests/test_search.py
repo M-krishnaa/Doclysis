@@ -131,7 +131,7 @@ def test_isolation_on_qdrant_server():
 
     from docylsis.retrieval.store import ChunkStore
 
-    client = QdrantClient(url="http://localhost:6333", timeout=3)
+    client = QdrantClient(url="http://127.0.0.1:6333", timeout=3)
     try:
         client.get_collections()
     except Exception:
@@ -150,3 +150,15 @@ def test_isolation_on_qdrant_server():
             assert run(TEXT, workspace_id="WSA", owner="user_b", k=50) == [], m
     finally:
         client.delete_collection(store.collection)
+
+
+def test_own_rrf_matches_qdrant_rrf(store):
+    """Cross-check: with the same k and candidate lists, my RRF and Qdrant's agree."""
+    texts = [f"clause {i} " + " ".join(["terminate", "notice", "fee", "party"][: 1 + i % 4]) + f" word{i}"
+             for i in range(12)]
+    index(store, [chunk(f"DQ{i:02d}_P001_C01", ws="WSA", owner="user_a", text=t) for i, t in enumerate(texts)])
+    r = Retriever(store, FakeEmbedder(), candidates=12)
+    q = "terminate with notice and fee"
+    mine = [h.chunk.chunk_id for h in r.hybrid(q, workspace_id="WSA", owner="user_a", k=5)]
+    native = [h.chunk.chunk_id for h in r.hybrid_native(q, workspace_id="WSA", owner="user_a", k=5)]
+    assert set(mine) == set(native)

@@ -22,10 +22,17 @@ class Settings(BaseSettings):
     embedding_model: str = "bge-small-en-v1.5"
 
     # Qdrant (Step 1c). ":memory:" runs an in-process store (tests, no Docker).
-    qdrant_url: str = "http://localhost:6333"
+    # 127.0.0.1, not localhost: on Windows "localhost" tries IPv6 first and each new
+    # connection waits ~2 s before falling back (measured: 2057 ms vs 12 ms per call).
+    qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_collection: str = "chunks"
     # BM25 needs the average document length; ~ the mean chunk length in words.
     bm25_avg_len: float = 180.0
+
+    # Retrieval (Step 2). candidates: how deep each list goes before hybrid fusion.
+    retrieval_k: int = 10
+    retrieval_candidates: int = 50
+    rrf_k: int = 60
 
 
 @lru_cache

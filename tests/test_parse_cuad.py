@@ -62,7 +62,7 @@ def test_corio_end_to_end_real_bge_and_qdrant(corio_chunks):
     from docylsis.retrieval.store import ChunkStore
     from docylsis.security.scan import scan_chunks
 
-    client = QdrantClient(url="http://localhost:6333", timeout=5)
+    client = QdrantClient(url="http://127.0.0.1:6333", timeout=5)
     try:
         client.get_collections()
     except Exception:
@@ -104,7 +104,7 @@ def test_step1_definition_of_done_through_the_api(monkeypatch):
     if not PDF.exists():
         pytest.skip("CUAD not downloaded")
     try:
-        QdrantClient(url="http://localhost:6333", timeout=3).get_collections()
+        QdrantClient(url="http://127.0.0.1:6333", timeout=3).get_collections()
     except Exception:
         pytest.skip("Qdrant server not running (docker compose up -d)")
 

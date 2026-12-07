@@ -38,7 +38,7 @@ def test_collection_has_both_vectors(store):
 @pytest.mark.slow
 def test_payload_indexes_on_qdrant_server():
     """In-memory Qdrant ignores payload indexes, so this needs `docker compose up -d`."""
-    client = QdrantClient(url="http://localhost:6333", timeout=3)
+    client = QdrantClient(url="http://127.0.0.1:6333", timeout=3)
     try:
         client.get_collections()
     except Exception:

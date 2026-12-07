@@ -116,7 +116,8 @@ class Retriever:
                                                 using="bm25", filter=flt, limit=self.candidates))
             points = self.store.client.query_points(
                 self.store.collection, prefetch=prefetch,
-                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                # Same k as hybrid(): with Qdrant's default k the two arms are not comparable.
+                query=models.RrfQuery(rrf=models.Rrf(k=self.rrf_k)),
                 query_filter=flt, limit=k, with_payload=True,
             ).points
             hits = _dedupe([Hit(_check(p.payload, workspace_id, owner), p.score) for p in points])
