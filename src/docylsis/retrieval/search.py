@@ -1,0 +1,135 @@
+"""Dense, BM25 and hybrid search, all behind one access filter (Step 2).
+
+Every query carries the same filter, inside the Qdrant query (spec section 7.2):
+
+    workspace_id == W  AND  owner == caller  AND  scan_status == "completed"
+                       AND  injection_detected == false
+
+Inside, not after: filtering a top-K list afterwards would return fewer than K
+results, and a bug in the post-filter would leak other users' text. As a second
+line of defence, every returned payload is checked again; a mismatch raises
+instead of returning (it would mean the filter itself is broken).
+
+Hybrid = my RRF over a dense list and a BM25 list (each `candidates` long).
+hybrid_native = Qdrant's own RRF over the same two lists, kept to compare against.
+"""
+
+from dataclasses import dataclass
+
+from qdrant_client import models
+
+from docylsis.retrieval.rrf import rrf
+from docylsis.retrieval.sparse import bm25_query
+from docylsis.retrieval.store import ChunkStore
+from docylsis.schemas.chunk import ChunkPayload
+from docylsis.tracing import span
+
+
+class AccessViolation(Exception):
+    """A search returned a chunk the filter should have excluded. Never expected."""
+
+
+@dataclass(frozen=True)
+class Hit:
+    chunk: ChunkPayload
+    score: float  # cosine, BM25 or RRF depending on the method: compare only within one
+
+
+def _match(key: str, value) -> models.FieldCondition:
+    return models.FieldCondition(key=key, match=models.MatchValue(value=value))
+
+
+def access_filter(workspace_id: str, owner: str) -> models.Filter:
+    """The one filter every search and every Analyze chunk read uses."""
+    if not workspace_id or not owner:
+        raise ValueError("workspace_id and owner are required")
+    return models.Filter(must=[
+        _match("workspace_id", workspace_id),
+        _match("owner", owner),
+        _match("scan_status", "completed"),
+        _match("injection_detected", False),
+    ])
+
+
+def _check(payload: dict, workspace_id: str, owner: str) -> ChunkPayload:
+    chunk = ChunkPayload(**payload)
+    if (chunk.workspace_id != workspace_id or chunk.owner != owner
+            or chunk.scan_status != "completed" or chunk.injection_detected):
+        raise AccessViolation(f"filter let through chunk {chunk.chunk_id}")
+    return chunk
+
+
+class Retriever:
+    def __init__(self, store: ChunkStore, embedder, rrf_k: int = 60, candidates: int = 50):
+        self.store, self.embedder = store, embedder
+        self.rrf_k, self.candidates = rrf_k, candidates
+
+    def _query(self, query, using: str, flt: models.Filter, limit: int,
+               workspace_id: str, owner: str) -> list[Hit]:
+        if not self.store.client.collection_exists(self.store.collection):
+            return []
+        points = self.store.client.query_points(
+            self.store.collection, query=query, using=using, query_filter=flt, limit=limit,
+            with_payload=True,
+        ).points
+        return _dedupe([Hit(_check(p.payload, workspace_id, owner), p.score) for p in points])
+
+    def dense(self, query: str, *, workspace_id: str, owner: str, k: int = 10) -> list[Hit]:
+        flt = access_filter(workspace_id, owner)
+        with span("retrieve.dense", k=k) as attrs:
+            hits = self._query(self.embedder.embed_query(query), "dense", flt, k, workspace_id, owner)
+            attrs.update(hits=len(hits), top_score=hits[0].score if hits else None)
+        return hits
+
+    def bm25(self, query: str, *, workspace_id: str, owner: str, k: int = 10) -> list[Hit]:
+        flt = access_filter(workspace_id, owner)
+        with span("retrieve.bm25", k=k) as attrs:
+            idx, vals = bm25_query(query)
+            hits = [] if not idx else self._query(models.SparseVector(indices=idx, values=vals),
+                                                  "bm25", flt, k, workspace_id, owner)
+            attrs.update(hits=len(hits), top_score=hits[0].score if hits else None)
+        return hits
+
+    def hybrid(self, query: str, *, workspace_id: str, owner: str, k: int = 10) -> list[Hit]:
+        with span("retrieve.hybrid", k=k, candidates=self.candidates, rrf_k=self.rrf_k) as attrs:
+            dense = self.dense(query, workspace_id=workspace_id, owner=owner, k=self.candidates)
+            sparse = self.bm25(query, workspace_id=workspace_id, owner=owner, k=self.candidates)
+            with span("retrieve.fuse", method="rrf"):
+                chunks = {h.chunk.chunk_id: h.chunk for h in dense + sparse}
+                fused = rrf([[h.chunk.chunk_id for h in dense], [h.chunk.chunk_id for h in sparse]],
+                            k=self.rrf_k)
+            hits = [Hit(chunks[cid], score) for cid, score in fused[:k]]
+            attrs["hits"] = len(hits)
+        return hits
+
+    def hybrid_native(self, query: str, *, workspace_id: str, owner: str, k: int = 10) -> list[Hit]:
+        """Qdrant's built-in RRF, for comparison with hybrid() in Experiment 1."""
+        flt = access_filter(workspace_id, owner)
+        with span("retrieve.hybrid_native", k=k, candidates=self.candidates) as attrs:
+            if not self.store.client.collection_exists(self.store.collection):
+                return []
+            idx, vals = bm25_query(query)
+            prefetch = [models.Prefetch(query=self.embedder.embed_query(query), using="dense",
+                                        filter=flt, limit=self.candidates)]
+            if idx:
+                prefetch.append(models.Prefetch(query=models.SparseVector(indices=idx, values=vals),
+                                                using="bm25", filter=flt, limit=self.candidates))
+            points = self.store.client.query_points(
+                self.store.collection, prefetch=prefetch,
+                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                query_filter=flt, limit=k, with_payload=True,
+            ).points
+            hits = _dedupe([Hit(_check(p.payload, workspace_id, owner), p.score) for p in points])
+            attrs["hits"] = len(hits)
+        return hits
+
+
+def _dedupe(hits: list[Hit]) -> list[Hit]:
+    """Keep the best-ranked hit per chunk_id. Two exist only for a few seconds after a
+    replacement, when old and new versions are both indexed (note 014)."""
+    seen, out = set(), []
+    for h in hits:
+        if h.chunk.chunk_id not in seen:
+            seen.add(h.chunk.chunk_id)
+            out.append(h)
+    return out
