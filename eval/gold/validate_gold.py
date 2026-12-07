@@ -8,7 +8,6 @@ Span matching ignores whitespace differences, because PDF and TXT extraction spa
 """
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
