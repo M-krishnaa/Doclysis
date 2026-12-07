@@ -107,7 +107,8 @@ def delete_document(workspace_id: str, document_id: str, session: SessionDep, us
                     store: StoreDep) -> None:
     try:
         service.delete_document(session, store, owner=user, workspace_id=workspace_id,
-                                document_id=document_id, uploads_dir=get_settings().uploads_dir)
+                                document_id=document_id, uploads_dir=get_settings().uploads_dir,
+                                cache_dir=get_settings().cache_dir)
     except (service.WorkspaceNotFound, service.DocumentNotFound):
         raise HTTPException(404, "document not found")
     except service.StoreUnavailable:
@@ -118,7 +119,8 @@ def delete_document(workspace_id: str, document_id: str, session: SessionDep, us
 def delete_workspace(workspace_id: str, session: SessionDep, user: UserDep, store: StoreDep) -> None:
     try:
         service.delete_workspace(session, store, owner=user, workspace_id=workspace_id,
-                                 uploads_dir=get_settings().uploads_dir)
+                                 uploads_dir=get_settings().uploads_dir,
+                                 cache_dir=get_settings().cache_dir)
     except service.WorkspaceNotFound:
         raise HTTPException(404, "workspace not found")
     except service.StoreUnavailable:

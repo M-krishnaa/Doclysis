@@ -141,3 +141,45 @@ def test_cleanup_failure_after_swap_keeps_new_version(doc_id, store, monkeypatch
     monkeypatch.setattr(store, "delete_points", real_delete)
     assert status == "ready" and row(doc_id).version == 2
     assert "Corio pays a NEW fee." in texts_in_store(store)  # new version is live (old may linger)
+
+
+# --- parse cache (Step 1e) ------------------------------------------------------
+
+from docylsis.config import get_settings  # noqa: E402
+from docylsis.ingestion import parse_cache  # noqa: E402
+
+
+def counting_parse(blocks):
+    calls = []
+    def parse(_path):
+        calls.append(1)
+        return blocks
+    return parse, calls
+
+
+def test_second_indexing_uses_the_parse_cache(doc_id, store):
+    parse, calls = counting_parse(BLOCKS)
+    index_document(doc_id, deps(parse=parse, store=store))
+    index_document(doc_id, deps(parse=parse, store=store))
+    assert len(calls) == 1
+    with get_sessionmaker()() as s:
+        hits = [r.attributes["parse_cache"] for r in s.scalars(select(Span).where(Span.step == "ingest"))]
+    assert hits == ["miss", "hit"]
+
+
+def test_swap_removes_old_cache_entry(doc_id, store):
+    start_replacement(doc_id, store)
+    d = get_settings().cache_dir
+    assert parse_cache.load(d, "user_a", "0" * 64) is not None
+    index_document(doc_id, deps(parse=lambda _p: NEW_BLOCKS, store=store), new_version=2, new_hash="1" * 64)
+    assert parse_cache.load(d, "user_a", "0" * 64) is None
+    assert parse_cache.load(d, "user_a", "1" * 64) == NEW_BLOCKS
+
+
+def test_failed_replacement_removes_new_cache_entry(doc_id, store):
+    start_replacement(doc_id, store)
+    index_document(doc_id, deps(parse=lambda _p: NEW_BLOCKS, embedder=FakeEmbedder(fail=True), store=store),
+                   new_version=2, new_hash="1" * 64)
+    d = get_settings().cache_dir
+    assert parse_cache.load(d, "user_a", "1" * 64) is None      # delete could never find it
+    assert parse_cache.load(d, "user_a", "0" * 64) is not None  # old version's entry kept

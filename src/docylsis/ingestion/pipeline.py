@@ -25,6 +25,7 @@ from pathlib import Path
 from docylsis.config import get_settings
 from docylsis.db.models import Document
 from docylsis.db.session import get_sessionmaker
+from docylsis.ingestion import parse_cache
 from docylsis.ingestion.chunk import chunk_blocks, embed_text
 from docylsis.ingestion.parse import Block, ParseError, parse_pdf
 from docylsis.retrieval.sparse import bm25_document
@@ -67,6 +68,7 @@ def index_document(document_id: str, deps: IndexDeps, new_version: int | None = 
             return "missing"
         replacing = new_version is not None
         version = new_version if replacing else doc.version
+        file_hash = new_hash if replacing else doc.content_hash
         if not replacing:
             doc.status = "indexing"
             s.commit()
@@ -77,7 +79,11 @@ def index_document(document_id: str, deps: IndexDeps, new_version: int | None = 
     with span("ingest", document_id=document_id, version=version, replacing=replacing,
               sensitive=doc.sensitive) as attrs:
         try:
-            blocks = deps.parse(path)
+            blocks = parse_cache.load(settings.cache_dir, doc.owner, file_hash)
+            attrs["parse_cache"] = "hit" if blocks is not None else "miss"
+            if blocks is None:
+                blocks = deps.parse(path)
+                parse_cache.save(settings.cache_dir, doc.owner, file_hash, blocks)
             chunks = chunk_blocks(
                 blocks, document_id=doc.id, workspace_id=doc.workspace_id, owner=doc.owner,
                 filename=doc.filename, sensitive=doc.sensitive,
@@ -108,8 +114,9 @@ def index_document(document_id: str, deps: IndexDeps, new_version: int | None = 
                 deps.store.delete_points(new_ids)
             except Exception:
                 log.exception("cleanup of %s v%s in Qdrant failed", document_id, version)
-            if replacing:  # the old version stays live; drop the new file
+            if replacing:  # the old version stays live; drop the new file and its cache
                 shutil.rmtree(path.parent, ignore_errors=True)
+                parse_cache.remove(settings.cache_dir, doc.owner, file_hash)
                 status = "replace_failed" if old_ids else "failed"
             else:
                 status = "failed"
@@ -129,6 +136,8 @@ def index_document(document_id: str, deps: IndexDeps, new_version: int | None = 
                 try:
                     deps.store.delete_points(old_ids)
                     _remove_other_versions(settings.uploads_dir, doc, keep=version)
+                    if doc.content_hash != file_hash:  # doc still holds the old row's values
+                        parse_cache.remove(settings.cache_dir, doc.owner, doc.content_hash)
                 except Exception:
                     swap["cleanup_failed"] = True
                     log.exception("cleanup of old version of %s failed", document_id)

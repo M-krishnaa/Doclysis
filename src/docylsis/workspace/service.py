@@ -13,7 +13,7 @@ Upload flow:
 
 Files live at uploads/<workspace>/<document>/v<version>/<filename>.
 
-Delete order: Qdrant points -> database rows -> files. If Qdrant fails, nothing is
+Delete order: Qdrant points -> database rows -> files and parse cache entries. If Qdrant fails, nothing is
 deleted (StoreUnavailable), so a search point never outlives its database row.
 """
 
@@ -29,6 +29,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from docylsis.db.models import Document, Workspace
+from docylsis.ingestion import parse_cache
 from docylsis.tracing import span
 
 
@@ -198,7 +199,7 @@ def upload_document(
 # --- delete -----------------------------------------------------------------
 
 def delete_document(session: Session, store, *, owner: str, workspace_id: str, document_id: str,
-                    uploads_dir: Path) -> None:
+                    uploads_dir: Path, cache_dir: Path) -> None:
     ws = get_owned_workspace(session, owner, workspace_id)
     doc = session.get(Document, document_id)
     if doc is None or doc.workspace_id != ws.id:
@@ -206,21 +207,25 @@ def delete_document(session: Session, store, *, owner: str, workspace_id: str, d
     with span("delete.document", workspace_id=ws.id, document_id=doc.id) as attrs:
         attrs["points"] = _delete_points(lambda: store.count_document(doc.id),
                                          lambda: store.delete_document(doc.id))
+        owner_, digest = doc.owner, doc.content_hash
         session.delete(doc)
         session.commit()
         attrs["files"] = _remove_tree(uploads_dir / ws.id / doc.id)
+        attrs["cache_entries"] = parse_cache.remove(cache_dir, owner_, digest)
 
 
 def delete_workspace(session: Session, store, *, owner: str, workspace_id: str,
-                     uploads_dir: Path) -> None:
+                     uploads_dir: Path, cache_dir: Path) -> None:
     ws = get_owned_workspace(session, owner, workspace_id)
     with span("delete.workspace", workspace_id=ws.id) as attrs:
         attrs["points"] = _delete_points(lambda: store.count("workspace_id", ws.id),
                                          lambda: store.delete_workspace(ws.id))
+        cached = [(d.owner, d.content_hash) for d in session.query(Document).filter_by(workspace_id=ws.id)]
         attrs["documents"] = session.query(Document).filter_by(workspace_id=ws.id).delete()
         session.delete(ws)
         session.commit()
         attrs["files"] = _remove_tree(uploads_dir / ws.id)
+        attrs["cache_entries"] = sum(parse_cache.remove(cache_dir, o, h) for o, h in cached)
 
 
 def _delete_points(count, delete) -> int:

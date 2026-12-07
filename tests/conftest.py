@@ -24,6 +24,7 @@ def db_url(tmp_path, monkeypatch) -> str:
     url = f"sqlite:///{(tmp_path / 'test.db').as_posix()}"
     monkeypatch.setenv("DOCYLSIS_DB_URL", url)
     monkeypatch.setenv("DOCYLSIS_UPLOADS_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("DOCYLSIS_CACHE_DIR", str(tmp_path / "cache"))
     get_settings.cache_clear()
     get_engine.cache_clear()
     run_migrations(url)

@@ -47,14 +47,16 @@ def test_delete_workspace_removes_file_rows_and_points(client, store):
     doc_ids = [indexed_document(client, store, ws, n) for n in ("a.pdf", "b.pdf")]
     other_ws = client.post("/workspaces", headers=A).json()["id"]
     keep = indexed_document(client, store, other_ws, "c.pdf")
-    root = get_settings().uploads_dir
+    root, cache = get_settings().uploads_dir, get_settings().cache_dir
     assert store.count("workspace_id", ws) > 0 and files_under(root / ws)
+    assert len(files_under(cache / "user_a")) == 3
 
     assert client.delete(f"/workspaces/{ws}", headers=A).status_code == 204
 
     assert store.count("workspace_id", ws) == 0
     assert all(store.count_document(d) == 0 for d in doc_ids)
     assert not (root / ws).exists()
+    assert len(files_under(cache / "user_a")) == 1   # only c.pdf, in the other workspace
     with get_sessionmaker()() as s:
         assert s.get(Workspace, ws) is None
         assert s.scalar(select(func.count()).select_from(Document).where(Document.workspace_id == ws)) == 0
@@ -68,6 +70,7 @@ def test_delete_document_removes_only_that_document(client, store):
     assert client.delete(f"/workspaces/{ws}/documents/{gone}", headers=A).status_code == 204
     assert store.count_document(gone) == 0 and store.count_document(kept) > 0
     assert not (get_settings().uploads_dir / ws / gone).exists()
+    assert len(files_under(get_settings().cache_dir / "user_a")) == 1
     assert client.get(f"/workspaces/{ws}/documents/{gone}", headers=A).status_code == 404
     assert client.get(f"/workspaces/{ws}/documents/{kept}", headers=A).status_code == 200
 
@@ -101,3 +104,4 @@ def test_delete_writes_span(client, store):
     with get_sessionmaker()() as s:
         sp = s.scalars(select(Span).where(Span.step == "delete.workspace")).one()
     assert sp.attributes["documents"] == 1 and sp.attributes["files"] == 1 and sp.attributes["points"] == 2
+    assert sp.attributes["cache_entries"] == 1

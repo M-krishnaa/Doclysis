@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     db_url: str = "sqlite:///docylsis.db"
     log_level: str = "INFO"
     uploads_dir: Path = Path("uploads")
+    cache_dir: Path = Path("cache")  # parse cache (Step 1e)
     max_upload_bytes: int = 20 * 1024 * 1024
 
     # Chunking (Step 1b). Words, not tokens: ~1.3 BGE tokens per English word, so

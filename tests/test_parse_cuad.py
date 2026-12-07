@@ -4,6 +4,7 @@ Slow (~60 s) and needs the CUAD download, so it is opt-in and never runs in CI:
     uv run pytest -m slow
 """
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -129,6 +130,9 @@ def test_step1_definition_of_done_through_the_api(monkeypatch):
         assert client.delete(f"/workspaces/{ws}", headers=a).status_code == 204
         assert store.count("workspace_id", ws) == 0
         assert not (get_settings().uploads_dir / ws).exists()
+        from docylsis.ingestion import parse_cache
+        digest = hashlib.sha256(PDF.read_bytes()).hexdigest()
+        assert not parse_cache.entry_path(get_settings().cache_dir, "user_a", digest).exists()
         assert client.get(f"/workspaces/{ws}/documents/{doc}", headers=a).status_code == 404
     finally:
         store.client.delete_collection(store.collection)
