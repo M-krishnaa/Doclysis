@@ -1,0 +1,8 @@
+# 011 Qdrant as the search store
+
+- **Problem:** store each chunk with a dense vector, a sparse BM25 vector and its payload, and search with payload filters (workspace, owner, scan status, sensitivity) applied inside the search, not after it.
+- **How it works:** one collection, `chunks`, one point per chunk (`src/docylsis/retrieval/store.py`). Named vectors: `dense` (384 dims, cosine, HNSW graph) and `bm25` (sparse, inverted index, `modifier=IDF` so Qdrant adds IDF at query time). Payload indexes on the six filter fields (keyword or bool) let filters prune candidates during search. Point IDs are UUIDv5 of `chunk_id`, so re-indexing overwrites. Delete is by `document_id` filter. Runs in Docker (`docker-compose.yml`, pinned `v1.20.0`, bound to 127.0.0.1, named volume).
+- **Why:** dense and sparse vectors in one store, filters inside the search (the ACL filter in step 2 needs this), native fusion to compare against my RRF, in-memory mode for CI tests without Docker.
+- **Alternatives:** pgvector (one database for everything, but BM25 needs a separate full-text setup and filtered HNSW is weaker); LanceDB (embedded, simple, less mature sparse support); FAISS (vectors only, no payload or filters).
+- **Test:** `tests/test_store.py` on in-memory Qdrant: vector config, idempotent upsert, payload kept, delete by document, BM25 query finds the keyword chunk. Slow, against Docker: payload indexes and types; Corio end to end (50 points in, 0 after delete).
+- **Limits:** in-memory mode ignores payload indexes (tested against Docker only). No auth on the dev instance (localhost only). IDF is computed over the whole collection, so other users' documents influence BM25 scores (a statistic, not content; revisit with one collection per workspace if it matters).

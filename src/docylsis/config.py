@@ -20,6 +20,12 @@ class Settings(BaseSettings):
     chunk_overlap_words: int = 40
     embedding_model: str = "bge-small-en-v1.5"
 
+    # Qdrant (Step 1c). ":memory:" runs an in-process store (tests, no Docker).
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_collection: str = "chunks"
+    # BM25 needs the average document length; ~ the mean chunk length in words.
+    bm25_avg_len: float = 180.0
+
 
 @lru_cache
 def get_settings() -> Settings:

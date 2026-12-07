@@ -49,3 +49,42 @@ def test_non_pdf_raises_parse_error(tmp_path):
     bad.write_bytes(b"%PDF-1.4 not really a pdf")
     with pytest.raises(ParseError):
         parse_pdf(bad)
+
+
+def test_corio_end_to_end_real_bge_and_qdrant(corio_chunks):
+    """parse -> chunk -> scan -> real BGE -> Docker Qdrant; then a gold question finds its page."""
+    from qdrant_client import QdrantClient
+
+    from docylsis.ingestion.chunk import embed_text
+    from docylsis.retrieval.embed import DIM, Embedder
+    from docylsis.retrieval.sparse import bm25_document
+    from docylsis.retrieval.store import ChunkStore
+    from docylsis.security.scan import scan_chunks
+
+    client = QdrantClient(url="http://localhost:6333", timeout=5)
+    try:
+        client.get_collections()
+    except Exception:
+        pytest.skip("Qdrant server not running (docker compose up -d)")
+
+    chunks = scan_chunks(corio_chunks)
+    emb = Embedder()
+    texts = [embed_text(c) for c in chunks]
+    store = ChunkStore(client, "test_e2e_corio", DIM)
+    client.delete_collection(store.collection)
+    try:
+        store.ensure_collection()
+        store.upsert(chunks, emb.embed_passages(texts), [bm25_document(t, 180.0) for t in texts])
+        assert store.count_document("DOCCORIO") == len(chunks)
+
+        # Sanity, not quality: the gold span's own words must find its page first.
+        # (Question-level retrieval quality is Experiment 1's job, not a pass/fail test.)
+        ev = next(i for i in load() if i.id == "q002").evidence[0]
+        top = client.query_points(store.collection, query=emb.embed_query(ev.span),
+                                  using="dense", limit=1).points[0]
+        assert top.payload["page"] == ev.page
+
+        store.delete_document("DOCCORIO")
+        assert store.count_document("DOCCORIO") == 0
+    finally:
+        client.delete_collection(store.collection)

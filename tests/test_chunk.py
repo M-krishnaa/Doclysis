@@ -107,3 +107,22 @@ def test_chunk_and_scan_write_spans():
         rows = {r.step: r for r in s.scalars(select(Span))}
     assert rows["ingest.chunk"].attributes["chunks"] == 1
     assert rows["ingest.scan"].attributes["scanner_version"] == SCANNER_VERSION
+
+
+def test_tables_are_never_split():
+    table = "| a | b |\n" + " ".join(["cell"] * 400)
+    out = chunk([Block(1, "text", words(50)), Block(1, "table", table), Block(1, "text", words(20, "z"))])
+    assert any(c.text == table for c in out)         # whole, alone
+    assert all(len(c.text.split()) <= 300 for c in out if c.text != table)
+
+
+def test_small_table_is_packed_with_text():
+    out = chunk([Block(1, "text", "Pricing follows."), Block(1, "table", "| fee | 10 |")])
+    assert len(out) == 1
+
+
+def test_embed_text_prepends_section():
+    from docylsis.ingestion.chunk import embed_text
+    c = chunk([Block(1, "list_item", "4 FEES."), Block(1, "text", "Corio pays.")])[0]
+    assert embed_text(c) == "FEES\nCorio pays."
+    assert embed_text(chunk([Block(1, "text", "Preamble.")])[0]) == "Preamble."

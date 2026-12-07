@@ -10,7 +10,10 @@ Rules:
 4. Inside one page+section run, pack whole blocks up to max_words. A new chunk
    starts with the last overlap_words words of the previous one, so a sentence cut at
    a boundary is still whole in one of them. A block longer than the budget is split
-   into word windows first. Every chunk has at most max_words words.
+   into word windows first. Every chunk has at most max_words words, except a
+   table: tables are never split (spec section 7), so a large one is a chunk alone.
+5. What gets embedded is embed_text(chunk): the section heading, then the text.
+   The stored text stays clean so citations quote the document exactly.
 
 New chunks fail closed (scan_status "pending", injection_detected True): nothing
 can be retrieved until a scanner has passed it.
@@ -48,12 +51,20 @@ def _pieces(text: str, size: int) -> list[str]:
     return [" ".join(words[i:i + size]) for i in range(0, len(words), size)]
 
 
-def _pack(texts: list[str], max_words: int, overlap_words: int) -> list[str]:
-    """Pack block texts (one page, one section) into chunks of at most max_words words."""
-    pieces = [p for t in texts for p in _pieces(t, max_words - overlap_words)]
+def _pack(items: list[tuple[str, bool]], max_words: int, overlap_words: int) -> list[str]:
+    """Pack (text, is_table) items of one page and section into chunks of at most
+    max_words words. A table is never split: one over the budget becomes a chunk alone."""
+    pieces = [p for text, is_table in items
+              for p in ([text] if is_table else _pieces(text, max_words - overlap_words))]
     chunks, current, count = [], [], 0
     for piece in pieces:
         n = len(piece.split())
+        if n > max_words:  # only a large table gets here
+            if current:
+                chunks.append("\n".join(current))
+            chunks.append(piece)
+            current, count = [], 0
+            continue
         if current and count + n > max_words:
             chunks.append("\n".join(current))
             tail = " ".join("\n".join(current).split()[-overlap_words:]) if overlap_words else ""
@@ -83,25 +94,27 @@ def chunk_blocks(
 
     with span("ingest.chunk", max_words=max_words, overlap_words=overlap_words) as attrs:
         # Group body text into runs of (page, section), in reading order.
-        runs: list[tuple[int, str, list[str]]] = []
+        runs: list[tuple[int, str, list[tuple[str, bool]]]] = []
         section, dropped = "", 0
         for block in blocks:
             if _NOISE.match(block.text):
                 dropped += 1
                 continue
-            heading = heading_of(block)
+            is_table = block.label == "table"
+            heading = None if is_table else heading_of(block)
             if heading is not None:
                 section = heading
                 continue
+            item = (block.text, is_table)
             if runs and runs[-1][0] == block.page and runs[-1][1] == section:
-                runs[-1][2].append(block.text)
+                runs[-1][2].append(item)
             else:
-                runs.append((block.page, section, [block.text]))
+                runs.append((block.page, section, [item]))
 
         chunks: list[ChunkPayload] = []
         per_page: dict[int, int] = {}
-        for page, sec, texts in runs:
-            for text in _pack(texts, max_words, overlap_words):
+        for page, sec, items in runs:
+            for text in _pack(items, max_words, overlap_words):
                 per_page[page] = per_page.get(page, 0) + 1
                 chunks.append(ChunkPayload(
                     chunk_id=f"{document_id}_P{page:03d}_C{per_page[page]:02d}",
@@ -120,3 +133,10 @@ def chunk_blocks(
         attrs.update(blocks=len(blocks), noise_dropped=dropped, chunks=len(chunks),
                      sections=len({c.section for c in chunks}))
         return chunks
+
+
+def embed_text(chunk: ChunkPayload) -> str:
+    """Text given to the embedders: heading breadcrumb first (spec section 7), so a
+    chunk under "TERM AND TERMINATION" matches a question about termination even when
+    its own text never uses the word."""
+    return f"{chunk.section}\n{chunk.text}" if chunk.section else chunk.text

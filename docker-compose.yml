@@ -1,0 +1,12 @@
+# Qdrant only (spec section 9). Start: docker compose up -d   Stop: docker compose down
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.20.0   # keep in step with qdrant-client in pyproject.toml
+    ports:
+      - "127.0.0.1:6333:6333"      # localhost only: no auth on a dev instance
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+volumes:
+  qdrant_data:

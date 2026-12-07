@@ -33,6 +33,54 @@ def db_url(tmp_path, monkeypatch) -> str:
     get_engine.cache_clear()
 
 
+class RecordingIndexer:
+    """Replaces background indexing in API tests: records document IDs, loads no models."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+
+    def __call__(self, document_id: str) -> str:
+        self.calls.append(document_id)
+        return "stored"
+
+
+@pytest.fixture(autouse=True)
+def indexer():
+    from docylsis.api.main import app
+    from docylsis.ingestion.pipeline import get_indexer
+
+    rec = RecordingIndexer()
+    app.dependency_overrides[get_indexer] = lambda: rec
+    yield rec
+    app.dependency_overrides.pop(get_indexer, None)
+
+
+class FakeEmbedder:
+    """Deterministic 384-dim vectors from word hashes, so similar texts get similar vectors."""
+
+    def __init__(self, fail: bool = False):
+        self.fail = fail
+
+    def _vec(self, text: str) -> list[float]:
+        import hashlib, math
+        v = [0.0] * 384
+        for w in text.lower().split():
+            v[int(hashlib.md5(w.encode()).hexdigest(), 16) % 384] += 1.0
+        n = math.sqrt(sum(x * x for x in v)) or 1.0
+        return [x / n for x in v]
+
+    def count_truncated(self, texts):
+        return 0
+
+    def embed_passages(self, texts):
+        if self.fail:
+            raise RuntimeError("embedder down")
+        return [self._vec(t) for t in texts]
+
+    def embed_query(self, text):
+        return self._vec(text)
+
+
 class FakeLLM:
     """Stands in for every model call in tests and CI. Returns canned, valid JSON and records calls."""
 

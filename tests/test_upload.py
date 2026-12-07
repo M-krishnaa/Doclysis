@@ -158,3 +158,23 @@ def test_db_failure_leaves_no_orphan_file(client, monkeypatch):
         upload(client, ws)
     assert not [p for p in get_settings().uploads_dir.rglob("*") if p.is_file()]
     assert count_documents() == 0
+
+
+def test_new_upload_schedules_indexing_once(client, indexer):
+    ws = make_workspace(client)
+    first = upload(client, ws)
+    assert first.status_code == 201
+    assert indexer.calls == [first.json()["document_id"]]
+    upload(client, ws)                      # same file again: no second indexing
+    assert len(indexer.calls) == 1
+
+
+def test_document_status_endpoint(client):
+    ws = make_workspace(client)
+    doc_id = upload(client, ws).json()["document_id"]
+    resp = client.get(f"/workspaces/{ws}/documents/{doc_id}", headers={"X-User": "user_a"})
+    assert resp.status_code == 200 and resp.json()["status"] == "stored"
+    other = client.get(f"/workspaces/{ws}/documents/{doc_id}", headers={"X-User": "user_b"})
+    assert other.status_code == 404
+    missing = client.get(f"/workspaces/{ws}/documents/DOCNOPE", headers={"X-User": "user_a"})
+    assert missing.status_code == 404
