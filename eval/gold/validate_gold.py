@@ -2,6 +2,7 @@
 
     uv run python eval/gold/validate_gold.py            # schema + spans found in CUAD text
     uv run python eval/gold/validate_gold.py --strict   # also: every evidence page filled in
+    uv run python eval/gold/validate_gold.py --pdf      # also: each page matches the PDF page index
 
 Drafted items have "page": null until a human checks the PDF and fills it in.
 Span matching ignores whitespace differences, because PDF and TXT extraction space text differently.
@@ -18,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 ROOT = Path(__file__).resolve().parents[2]
 GOLD_PATH = Path(__file__).with_name("gold.jsonl")
 CUAD_TXT = ROOT / "data" / "cuad" / "CUAD_v1" / "full_contract_txt"
+CUAD_PDF = ROOT / "data" / "cuad" / "CUAD_v1" / "full_contract_pdf"
 
 
 class Evidence(BaseModel):
@@ -83,9 +85,43 @@ def span_errors(items: list[GoldItem], txt_dir: Path = CUAD_TXT) -> list[str]:
     return errors
 
 
+def pdf_pages(pdf: Path) -> list[str]:
+    """Whitespace-normalized text of each PDF page, index 0 = page 1."""
+    import pypdfium2  # installed with Docling; only this optional check needs it
+    doc = pypdfium2.PdfDocument(pdf)
+    try:
+        return [normalize(page.get_textpage().get_text_range()) for page in doc]
+    finally:
+        doc.close()
+
+
+def page_errors(items: list[GoldItem], pdf_dir: Path = CUAD_PDF) -> list[str]:
+    """Check each evidence page against the PDF page index (what citations use),
+    not the page number printed on the page."""
+    paths = {p.name: p for p in pdf_dir.rglob("*") if p.suffix.lower() == ".pdf"}
+    errors, cache = [], {}
+    for item in items:
+        for ev in item.evidence:
+            if ev.document not in paths:
+                errors.append(f"{item.id}: no CUAD PDF for {ev.document}")
+                continue
+            if ev.document not in cache:
+                cache[ev.document] = pdf_pages(paths[ev.document])
+            span = normalize(ev.span)
+            found = [n for n, text in enumerate(cache[ev.document], 1) if span in text]
+            if not found:
+                errors.append(f"{item.id}: span not on any single PDF page (page break inside it?): "
+                              f"{ev.span[:60]!r}")
+            elif ev.page not in found:
+                errors.append(f"{item.id}: page {ev.page}, but span is on PDF page(s) {found}")
+    return errors
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--strict", action="store_true", help="require every evidence page")
+    ap.add_argument("--pdf", action="store_true",
+                    help="check every evidence page against the CUAD PDF page index")
     args = ap.parse_args()
 
     items = load()
@@ -94,6 +130,11 @@ def main() -> int:
         problems += span_errors(items)
     else:
         print("CUAD text not found; skipped span check (run scripts/download_cuad.py)")
+    if args.pdf:
+        if CUAD_PDF.exists():
+            problems += page_errors(items)
+        else:
+            problems.append("--pdf given but CUAD PDFs not found (run scripts/download_cuad.py)")
     missing_pages = [i.id for i in items for e in i.evidence if e.page is None]
     if args.strict and missing_pages:
         problems.append(f"pages missing: {sorted(set(missing_pages))}")
