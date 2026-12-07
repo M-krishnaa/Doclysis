@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     retrieval_candidates: int = 50
     rrf_k: int = 60
 
+    # Reranking (Step 3): the top rerank_depth hybrid candidates are rescored.
+    # 20 from the dev sweep (note 018): same nDCG@10 as 30/50/100, ~1.3 s vs 2.0-4.4 s.
+    rerank_model: str = "ms-marco-MiniLM-L-6-v2"
+    rerank_depth: int = 20
+
 
 @lru_cache
 def get_settings() -> Settings:

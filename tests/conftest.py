@@ -97,6 +97,20 @@ class FakeEmbedder:
         return self._vec(text)
 
 
+class FakeReranker:
+    """Scores by how many distinct query words a text contains. Deterministic, no model."""
+
+    name = "fake-reranker"
+
+    def __init__(self):
+        self.calls = 0
+
+    def score(self, query, texts):
+        self.calls += 1
+        q = set(query.lower().split())
+        return [float(len(q & set(t.lower().split()))) for t in texts]
+
+
 class FakeLLM:
     """Stands in for every model call in tests and CI. Returns canned, valid JSON and records calls."""
 

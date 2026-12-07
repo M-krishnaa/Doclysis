@@ -1,9 +1,10 @@
-"""Experiment 1: retrieval ablation (spec section 8). Arms without rerank (step 2);
-the rerank arm joins in step 3.
+"""Experiment 1: retrieval ablation (spec section 8): dense, BM25, hybrid (my RRF),
+Qdrant's native hybrid, and hybrid + cross-encoder rerank.
 
     docker compose up -d
-    uv run python -m eval.run_retrieval                 # dev split, 50-document corpus
-    uv run python -m eval.run_retrieval --split test    # report only once, at the end
+    uv run python -u -m eval.run_retrieval                              # dev split
+    uv run python -u -m eval.run_retrieval --rerank-depths 20,30,50,100  # depth sweep
+    uv run python -u -m eval.run_retrieval --split test                 # once, at the end
 
 Held fixed across arms: corpus, chunks, embedding model, K. Unanswerable questions
 are excluded (they calibrate the evidence threshold in step 4). Each run is saved to
@@ -16,19 +17,21 @@ import statistics
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from docylsis.config import get_settings
 from docylsis.db.models import EvalRun
 from docylsis.db.session import get_sessionmaker
 from docylsis.ingestion.pipeline import default_deps
+from docylsis.retrieval.rerank import Reranker
 from docylsis.retrieval.search import Hit, Retriever
 from docylsis.workspace.service import safe_filename
 from eval import corpus as corpus_mod
 from eval.gold.validate_gold import GoldItem, load
 from eval.metrics import bootstrap_ci, covers, mrr, ndcg_at_k, paired_bootstrap_diff, recall_at_k
 
-ARMS = ["dense", "bm25", "hybrid", "hybrid_native"]
+ARMS = ["dense", "bm25", "hybrid", "hybrid_native", "hybrid_rerank"]
 METRICS = ["recall@5", "recall@10", "mrr", "ndcg@10"]
 
 
@@ -39,14 +42,27 @@ def judge(hits: list[Hit], item: GoldItem) -> list[set[int]]:
              if h.chunk.filename == doc and covers(h.chunk.text, span)} for h in hits]
 
 
-def evaluate(retriever: Retriever, items: list[GoldItem], arms: list[str], *, workspace_id: str,
+def arm_functions(retriever: Retriever, arms: list[str], rerank_depths: list[int]) -> dict[str, Callable]:
+    """Name -> search function. hybrid_rerank becomes one arm per depth when sweeping."""
+    out: dict[str, Callable] = {}
+    for arm in arms:
+        if arm == "hybrid_rerank":
+            for d in rerank_depths:
+                name = arm if len(rerank_depths) == 1 else f"{arm}@{d}"
+                out[name] = lambda q, d=d, **kw: retriever.hybrid_rerank(q, depth=d, **kw)
+        else:
+            out[arm] = getattr(retriever, arm)
+    return out
+
+
+def evaluate(arms: dict[str, Callable], items: list[GoldItem], *, workspace_id: str,
              owner: str, k: int) -> dict[str, list[dict]]:
     depth = max(k, 10)
     results: dict[str, list[dict]] = {arm: [] for arm in arms}
     for item in items:
-        for arm in arms:
+        for arm, search in arms.items():
             t0 = time.perf_counter()
-            hits = getattr(retriever, arm)(item.question, workspace_id=workspace_id, owner=owner, k=depth)
+            hits = search(item.question, workspace_id=workspace_id, owner=owner, k=depth)
             latency_ms = (time.perf_counter() - t0) * 1000
             ranked, n = judge(hits, item), len(item.evidence)
             results[arm].append({
@@ -87,15 +103,15 @@ def git_sha() -> str:
 
 
 def print_report(summary: dict) -> None:
-    print(f"\n{'arm':<14}" + "".join(f"{m:>22}" for m in METRICS) + f"{'ms mean/p95':>16}")
+    print(f"\n{'arm':<18}" + "".join(f"{m:>22}" for m in METRICS) + f"{'ms mean/p95':>16}")
     for arm, s in summary.items():
         cells = "".join(f"{s[m]['mean']:>8.3f} [{s[m]['lo']:.2f},{s[m]['hi']:.2f}]" for m in METRICS)
-        print(f"{arm:<14}{cells}{s['latency_ms']['mean']:>9.0f}/{s['latency_ms']['p95']:.0f}")
+        print(f"{arm:<18}{cells}{s['latency_ms']['mean']:>9.0f}/{s['latency_ms']['p95']:.0f}")
     print("\nnDCG@10 by question type:")
     types = sorted({t for s in summary.values() for t in s["by_type"]})
-    print(f"{'arm':<14}" + "".join(f"{t:>14}" for t in types))
+    print(f"{'arm':<18}" + "".join(f"{t:>14}" for t in types))
     for arm, s in summary.items():
-        print(f"{arm:<14}" + "".join(f"{s['by_type'][t]['ndcg@10']:>10.3f} n={s['by_type'][t]['n']}"
+        print(f"{arm:<18}" + "".join(f"{s['by_type'][t]['ndcg@10']:>10.3f} n={s['by_type'][t]['n']}"
                                      if t in s["by_type"] else f"{'-':>14}" for t in types))
     for arm, s in summary.items():
         if "ndcg@10_vs_dense" in s:
@@ -104,7 +120,7 @@ def print_report(summary: dict) -> None:
             print(f"{arm} vs dense, nDCG@10: {d['mean']:+.3f} [{d['lo']:+.3f}, {d['hi']:+.3f}] -> {verdict}")
     print("\nmissed in top 10 (recall@10 = 0):")
     for arm, s in summary.items():
-        print(f"  {arm:<14} {', '.join(s['misses@10']) or '-'}")
+        print(f"  {arm:<18} {', '.join(s['misses@10']) or '-'}")
 
 
 def main() -> int:
@@ -113,6 +129,7 @@ def main() -> int:
     ap.add_argument("--docs", type=int, default=50, help="corpus size: gold contracts + random distractors")
     ap.add_argument("--seed", type=int, default=13)
     ap.add_argument("--arms", default=",".join(ARMS))
+    ap.add_argument("--rerank-depths", default=None, help="comma list, e.g. 20,30,50,100 (default: setting)")
     args = ap.parse_args()
     arms = args.arms.split(",")
     if unknown := set(arms) - set(ARMS):
@@ -130,11 +147,17 @@ def main() -> int:
         raise SystemExit(f"gold documents failed to index: {sorted(missing)}")
     print(f"{len(corpus.documents)} documents ready, {len(corpus.failed)} failed: {corpus.failed or ''}")
 
-    retriever = Retriever(deps.store, deps.embedder, rrf_k=settings.rrf_k, candidates=settings.retrieval_candidates)
-    retriever.dense("warm up", workspace_id=corpus.workspace_id, owner=corpus.owner)  # load BGE before timing
+    depths = [int(d) for d in args.rerank_depths.split(",")] if args.rerank_depths else [settings.rerank_depth]
+    retriever = Retriever(deps.store, deps.embedder, rrf_k=settings.rrf_k, candidates=settings.retrieval_candidates,
+                          reranker=Reranker(settings.rerank_model), rerank_depth=settings.rerank_depth)
+    # load BGE (and the cross-encoder) before timing anything
+    retriever.dense("warm up", workspace_id=corpus.workspace_id, owner=corpus.owner)
+    if "hybrid_rerank" in arms:
+        retriever.hybrid_rerank("warm up", workspace_id=corpus.workspace_id, owner=corpus.owner)
+    functions = arm_functions(retriever, arms, depths)
 
-    print(f"Running {len(arms)} arms on {len(items)} {args.split} questions...")
-    results = evaluate(retriever, items, arms, workspace_id=corpus.workspace_id, owner=corpus.owner,
+    print(f"Running {len(functions)} arms on {len(items)} {args.split} questions...")
+    results = evaluate(functions, items, workspace_id=corpus.workspace_id, owner=corpus.owner,
                        k=settings.retrieval_k)
     summary = summarize(results)
     print_report(summary)
@@ -142,6 +165,7 @@ def main() -> int:
     config = {"split": args.split, "arms": arms, "questions": len(items), "corpus_docs": len(corpus.documents),
               "corpus_failed": len(corpus.failed), "seed": args.seed, "k": settings.retrieval_k,
               "candidates": settings.retrieval_candidates, "rrf_k": settings.rrf_k,
+              "rerank_model": settings.rerank_model, "rerank_depths": depths,
               "embedding_model": settings.embedding_model, "chunk_max_words": settings.chunk_max_words,
               "chunk_overlap_words": settings.chunk_overlap_words, "bm25_avg_len": settings.bm25_avg_len}
     run_id = f"retrieval-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:4]}"

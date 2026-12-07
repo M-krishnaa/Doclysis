@@ -12,12 +12,15 @@ instead of returning (it would mean the filter itself is broken).
 
 Hybrid = my RRF over a dense list and a BM25 list (each `candidates` long).
 hybrid_native = Qdrant's own RRF over the same two lists, kept to compare against.
+hybrid_rerank = hybrid top `rerank_depth`, rescored by the cross-encoder: the Ask
+mode default (spec section 7.3). Reranking only reorders chunks the filter allowed.
 """
 
 from dataclasses import dataclass
 
 from qdrant_client import models
 
+from docylsis.ingestion.chunk import embed_text
 from docylsis.retrieval.rrf import rrf
 from docylsis.retrieval.sparse import bm25_query
 from docylsis.retrieval.store import ChunkStore
@@ -32,7 +35,7 @@ class AccessViolation(Exception):
 @dataclass(frozen=True)
 class Hit:
     chunk: ChunkPayload
-    score: float  # cosine, BM25 or RRF depending on the method: compare only within one
+    score: float  # cosine, BM25, RRF or reranker logit by method: compare only within one
 
 
 def _match(key: str, value) -> models.FieldCondition:
@@ -60,9 +63,11 @@ def _check(payload: dict, workspace_id: str, owner: str) -> ChunkPayload:
 
 
 class Retriever:
-    def __init__(self, store: ChunkStore, embedder, rrf_k: int = 60, candidates: int = 50):
+    def __init__(self, store: ChunkStore, embedder, rrf_k: int = 60, candidates: int = 50,
+                 reranker=None, rerank_depth: int = 30):
         self.store, self.embedder = store, embedder
         self.rrf_k, self.candidates = rrf_k, candidates
+        self.reranker, self.rerank_depth = reranker, rerank_depth
 
     def _query(self, query, using: str, flt: models.Filter, limit: int,
                workspace_id: str, owner: str) -> list[Hit]:
@@ -99,6 +104,23 @@ class Retriever:
                 fused = rrf([[h.chunk.chunk_id for h in dense], [h.chunk.chunk_id for h in sparse]],
                             k=self.rrf_k)
             hits = [Hit(chunks[cid], score) for cid, score in fused[:k]]
+            attrs["hits"] = len(hits)
+        return hits
+
+    def hybrid_rerank(self, query: str, *, workspace_id: str, owner: str, k: int = 10,
+                      depth: int | None = None) -> list[Hit]:
+        """Ask mode retrieval. Scores are reranker logits; ties break by chunk_id, so the
+        same query over the same index always gives the same order."""
+        if self.reranker is None:
+            raise ValueError("hybrid_rerank needs a reranker")
+        depth = depth or self.rerank_depth
+        with span("retrieve.hybrid_rerank", k=k, depth=depth) as attrs:
+            candidates = self.hybrid(query, workspace_id=workspace_id, owner=owner, k=depth)
+            with span("retrieve.rerank", model=self.reranker.name, candidates=len(candidates)) as rr:
+                scores = self.reranker.score(query, [embed_text(h.chunk) for h in candidates])
+                ranked = sorted(zip(candidates, scores), key=lambda pair: (-pair[1], pair[0].chunk.chunk_id))
+                rr["top_score"] = ranked[0][1] if ranked else None
+            hits = [Hit(h.chunk, s) for h, s in ranked[:k]]
             attrs["hits"] = len(hits)
         return hits
 

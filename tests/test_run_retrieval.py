@@ -4,8 +4,8 @@ from docylsis.retrieval.search import Retriever
 from docylsis.retrieval.sparse import bm25_document
 from docylsis.schemas.chunk import ChunkPayload
 from eval.gold.validate_gold import Evidence, GoldItem
-from eval.run_retrieval import ARMS, METRICS, evaluate, judge, summarize
-from tests.conftest import FakeEmbedder
+from eval.run_retrieval import ARMS, METRICS, arm_functions, evaluate, judge, summarize
+from tests.conftest import FakeEmbedder, FakeReranker
 
 TERM = "The initial term of this Agreement is five (5) years from the Effective Date."
 FEES = "Corio shall pay a license fee of one million dollars per quarter."
@@ -29,7 +29,7 @@ def setup(store):
     emb = FakeEmbedder()
     store.upsert(chunks, emb.embed_passages([c.text for c in chunks]),
                  [bm25_document(c.text, 10.0) for c in chunks], 1)
-    return Retriever(store, emb, candidates=10)
+    return Retriever(store, emb, candidates=10, reranker=FakeReranker())
 
 
 def test_judge_needs_the_right_document(store):
@@ -44,7 +44,7 @@ def test_evaluate_and_summarize(store):
     items = [item("q001", "What is the initial term in years?", "a.pdf", "initial term of this Agreement is five (5) years"),
              item("q002", "What license fee does Corio pay?", "b.pdf", "pay a license fee of one million dollars",
                   type_="keyword")]
-    results = evaluate(r, items, ARMS, workspace_id="WS", owner="eval", k=10)
+    results = evaluate(arm_functions(r, ARMS, [30]), items, workspace_id="WS", owner="eval", k=10)
     assert all(len(rows) == 2 for rows in results.values())
     assert all(row["recall@10"] == 1.0 for rows in results.values() for row in rows)  # 2-chunk corpus
     summary = summarize(results)
@@ -52,3 +52,8 @@ def test_evaluate_and_summarize(store):
     assert all(set(METRICS) <= set(s) for s in summary.values())
     assert summary["hybrid"]["by_type"]["keyword"]["n"] == 1
     assert "ndcg@10_vs_dense" in summary["bm25"] and "ndcg@10_vs_dense" not in summary["dense"]
+
+
+def test_depth_sweep_makes_one_arm_per_depth(store):
+    names = list(arm_functions(setup(store), ["dense", "hybrid_rerank"], [20, 50]))
+    assert names == ["dense", "hybrid_rerank@20", "hybrid_rerank@50"]
