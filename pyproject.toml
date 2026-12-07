@@ -6,11 +6,14 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.20.1",
+    "docling>=2.156.0",
     "fastapi>=0.165.2",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "python-multipart>=0.0.34",
     "sqlalchemy>=2.1.10",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
     "uvicorn[standard]>=0.55.0",
 ]
 
@@ -24,7 +27,19 @@ packages = ["src/docylsis"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
-addopts = "-ra"
+addopts = "-ra -m 'not slow'"
+markers = ["slow: real models or CUAD data; opt-in with `pytest -m slow`, never in CI"]
+
+# Torch from the CPU-only index: the GPU stays free for Ollama, and CI does not
+# download ~3 GB of CUDA wheels on Linux.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
 
 [dependency-groups]
 dev = [

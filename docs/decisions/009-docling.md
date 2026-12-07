@@ -1,0 +1,9 @@
+# 009 Docling for PDF parsing
+
+- **Problem:** contracts must become text with a page number per piece and enough layout to find headings, lists and tables. Plain text extraction loses reading order in multi-column pages and tables.
+- **How it works:** Docling renders each page, runs a layout model (detects text, headings, list items, tables, headers/footers) and TableFormer for table structure, then joins this with the PDF's own text layer into a `DoclingDocument`. Each item has a label and `prov` (page number and bounding box). `src/docylsis/ingestion/parse.py` walks the items in reading order and keeps `(page, label, text)`; page headers, footers and pictures are dropped; tables become Markdown.
+- **Settings:** OCR off (CUAD has a text layer; OCR made parsing ~4x slower, 248 s vs 60 s on a 13-page contract including model load, and can introduce character errors). Torch from the CPU-only index: the GPU stays free for Ollama, and CI does not download CUDA wheels.
+- **Why:** best open-source layout quality for business documents, runs locally (sensitive documents never leave the machine), page provenance per item, MIT licence.
+- **Alternatives:** pypdf / pdfplumber (fast, but no layout labels; headings and tables need hand-written heuristics on raw lines); Unstructured (similar idea, heavier dependency tree, hosted API pushes data off-machine); PyMuPDF (fast, AGPL licence).
+- **Test:** `tests/test_parse_cuad.py` (opt-in, `uv run pytest -m slow`): the Corio contract parses; every verified gold span for it is found in a chunk; a corrupt PDF raises `ParseError`.
+- **Limits:** ~35 s per 13-page contract on CPU (first call also loads models); scanned PDFs without a text layer are rejected; Docling mislabels most numbered clause headings as list items (handled in the chunker, note 010); ~1-2 GB of dependencies.

@@ -14,6 +14,12 @@ class Settings(BaseSettings):
     uploads_dir: Path = Path("uploads")
     max_upload_bytes: int = 20 * 1024 * 1024
 
+    # Chunking (Step 1b). Words, not tokens: ~1.3 BGE tokens per English word, so
+    # 300 words is ~400 tokens, under BGE-small's 512-token limit.
+    chunk_max_words: int = 300
+    chunk_overlap_words: int = 40
+    embedding_model: str = "bge-small-en-v1.5"
+
 
 @lru_cache
 def get_settings() -> Settings:
