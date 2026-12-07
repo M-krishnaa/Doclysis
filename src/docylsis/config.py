@@ -46,6 +46,14 @@ class Settings(BaseSettings):
     evidence_threshold: float = 0.776
     evidence_calibrated_for: str = "ms-marco-MiniLM-L-6-v2@20"
 
+    # Context budgets (Step 5). local_num_ctx is passed to Ollama explicitly: its
+    # default can silently truncate long prompts. Remote is capped for cost.
+    context_max_chunks: int = 5
+    local_num_ctx: int = 4096
+    local_answer_tokens: int = 512
+    remote_context_tokens: int = 32000
+    remote_answer_tokens: int = 1024
+
 
 @lru_cache
 def get_settings() -> Settings:
