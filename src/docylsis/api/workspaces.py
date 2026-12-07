@@ -4,17 +4,20 @@ There is no real login (spec section 3). The caller names itself in the X-User h
 which the UI's user selector will set. This makes isolation testable; it is not authentication.
 """
 
+import dataclasses
 import re
 from collections.abc import Callable, Iterator
 from typing import Annotated
 
 from fastapi import (APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException,
                      Response, UploadFile)
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from docylsis.config import get_settings
 from docylsis.db.models import Document
 from docylsis.db.session import get_sessionmaker
+from docylsis.generation.ask import AskDeps, ask, get_ask_deps
 from docylsis.ingestion.pipeline import get_indexer, get_store
 from docylsis.retrieval.store import ChunkStore
 from docylsis.workspace import service
@@ -125,3 +128,22 @@ def delete_workspace(workspace_id: str, session: SessionDep, user: UserDep, stor
         raise HTTPException(404, "workspace not found")
     except service.StoreUnavailable:
         raise HTTPException(503, "search store unavailable; nothing was deleted")
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+
+
+AskDepsDep = Annotated[AskDeps, Depends(get_ask_deps)]
+
+
+@router.post("/{workspace_id}/ask")
+def ask_question(workspace_id: str, body: AskRequest, session: SessionDep, user: UserDep, deps: AskDepsDep) -> dict:
+    """Ask mode. Answers come only from this user's ready, scanned chunks in this workspace."""
+    try:
+        service.get_owned_workspace(session, user, workspace_id)
+    except service.WorkspaceNotFound:
+        raise HTTPException(404, "workspace not found")
+    result = ask(body.question, workspace_id=workspace_id, owner=user, retriever=deps.retriever, llm=deps.llm,
+                 settings=get_settings())
+    return dataclasses.asdict(result)

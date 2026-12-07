@@ -49,8 +49,12 @@ class Settings(BaseSettings):
     # Context budgets (Step 5). local_num_ctx is passed to Ollama explicitly: its
     # default can silently truncate long prompts. Remote is capped for cost.
     context_max_chunks: int = 5
+
+    # Local model (Step 6), served by Ollama. 127.0.0.1 for the same reason as Qdrant.
+    local_model: str = "qwen2.5:3b"
+    ollama_url: str = "http://127.0.0.1:11434"
     local_num_ctx: int = 4096
-    local_answer_tokens: int = 512
+    local_answer_tokens: int = 768
     remote_context_tokens: int = 32000
     remote_answer_tokens: int = 1024
 

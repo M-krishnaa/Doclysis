@@ -68,7 +68,7 @@ def test_write_failure_does_not_break_caller(monkeypatch):
 
 def test_fake_llm_call_is_traced(fake_llm):
     with span("llm.local", model=fake_llm.model) as attrs:
-        reply = json.loads(fake_llm.complete([{"role": "user", "content": "q"}]))
+        reply = json.loads(fake_llm.complete([{"role": "user", "content": "q"}]).text)
         attrs["n_claims"] = len(reply["claims"])
     (row,) = all_spans()
     assert row.attributes == {"model": "fake-llm", "n_claims": 1}

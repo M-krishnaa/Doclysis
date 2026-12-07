@@ -7,6 +7,7 @@ from alembic.config import Config
 
 from docylsis.config import get_settings
 from docylsis.db.session import get_engine
+from docylsis.generation.llm import LLMResult
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -123,9 +124,11 @@ class FakeLLM:
         }
         self.calls: list[list[dict]] = []
 
-    def complete(self, messages: list[dict]) -> str:
+    def complete(self, messages: list[dict], **kwargs) -> LLMResult:
         self.calls.append(messages)
-        return json.dumps(self.reply)
+        self.kwargs = kwargs
+        text = self.reply if isinstance(self.reply, str) else json.dumps(self.reply)
+        return LLMResult(text=text, model=self.model, prompt_tokens=100, completion_tokens=20)
 
 
 @pytest.fixture
