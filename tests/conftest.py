@@ -23,6 +23,7 @@ def db_url(tmp_path, monkeypatch) -> str:
     """Every test gets its own migrated SQLite file; the real docylsis.db is never touched."""
     url = f"sqlite:///{(tmp_path / 'test.db').as_posix()}"
     monkeypatch.setenv("DOCYLSIS_DB_URL", url)
+    monkeypatch.setenv("DOCYLSIS_UPLOADS_DIR", str(tmp_path / "uploads"))
     get_settings.cache_clear()
     get_engine.cache_clear()
     run_migrations(url)

@@ -2,7 +2,17 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -36,6 +46,13 @@ class Document(Base):
     sensitive: Mapped[bool] = mapped_column(Boolean, default=False)
     status: Mapped[str] = mapped_column(String(32), default="pending")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    # One live document per name per workspace: a re-upload with the same name is a
+    # no-op (same hash) or a replacement (new hash), never a second row. The database
+    # enforces this, so two concurrent uploads cannot both win.
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "filename", name="uq_documents_workspace_filename"),
+    )
 
 
 class Span(Base):

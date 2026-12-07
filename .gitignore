@@ -17,6 +17,7 @@ build/
 # Local data: never commit datasets, uploads, vectors or databases
 data/
 uploads/
+cache/
 qdrant_storage/
 *.db
 *.db-wal

@@ -7,6 +7,7 @@ import uuid
 from fastapi import FastAPI, Request, Response
 from sqlalchemy import text
 
+from docylsis.api.workspaces import router as workspaces_router
 from docylsis.config import get_settings
 from docylsis.db.session import get_engine
 from docylsis.logging_setup import request_id_var, setup_logging
@@ -16,6 +17,7 @@ setup_logging(get_settings().log_level)
 log = logging.getLogger(__name__)
 
 app = FastAPI(title="Docylsis")
+app.include_router(workspaces_router)
 
 # A client-supplied request ID is untrusted input: accept only short, plain IDs.
 _SAFE_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
