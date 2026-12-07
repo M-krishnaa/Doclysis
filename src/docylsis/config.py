@@ -39,6 +39,13 @@ class Settings(BaseSettings):
     rerank_model: str = "ms-marco-MiniLM-L-6-v2"
     rerank_depth: int = 20
 
+    # Evidence check (Step 4). Set by `uv run python -m eval.calibrate_evidence` on the
+    # dev split (run evidence-20261207-172215-c303, note 019); valid only for
+    # evidence_calibrated_for (reranker@depth).
+    evidence_signal: str = "top3_mean"
+    evidence_threshold: float = 0.776
+    evidence_calibrated_for: str = "ms-marco-MiniLM-L-6-v2@20"
+
 
 @lru_cache
 def get_settings() -> Settings:
