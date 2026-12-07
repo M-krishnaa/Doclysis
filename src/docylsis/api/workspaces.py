@@ -15,7 +15,8 @@ from sqlalchemy.orm import Session
 from docylsis.config import get_settings
 from docylsis.db.models import Document
 from docylsis.db.session import get_sessionmaker
-from docylsis.ingestion.pipeline import get_indexer
+from docylsis.ingestion.pipeline import get_indexer, get_store
+from docylsis.retrieval.store import ChunkStore
 from docylsis.workspace import service
 
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
@@ -53,7 +54,7 @@ async def upload_document(
     session: SessionDep,
     user: UserDep,
     background: BackgroundTasks,
-    indexer: Annotated[Callable[[str], str], Depends(get_indexer)],
+    indexer: Annotated[Callable[..., str], Depends(get_indexer)],
     file: Annotated[UploadFile, File()],
     sensitive: Annotated[bool, Form()],  # required: the user must choose (spec section 3)
 ) -> dict:
@@ -61,7 +62,7 @@ async def upload_document(
     # Read at most one byte past the limit, so an oversized upload is never loaded whole.
     data = await file.read(settings.max_upload_bytes + 1)
     try:
-        doc, duplicate = service.upload_document(
+        doc, outcome = service.upload_document(
             session, owner=user, workspace_id=workspace_id, filename=file.filename or "",
             data=data, sensitive=sensitive, uploads_dir=settings.uploads_dir,
             max_bytes=settings.max_upload_bytes,
@@ -70,12 +71,18 @@ async def upload_document(
         raise HTTPException(404, "workspace not found")
     except service.UploadRejected as e:
         raise HTTPException(e.status_code, e.reason)
-    if duplicate:
+    version = doc.version
+    if outcome == "duplicate":
         response.status_code = 200
+    elif outcome == "replace":
+        # 202: accepted; the old version stays live until the new one is indexed.
+        response.status_code = 202
+        version = doc.version + 1
+        background.add_task(indexer, doc.id, new_version=version, new_hash=service.content_hash(data))
     else:
         background.add_task(indexer, doc.id)  # runs after the response is sent
-    return {"document_id": doc.id, "filename": doc.filename, "version": doc.version,
-            "sensitive": doc.sensitive, "status": doc.status, "duplicate": duplicate}
+    return {"document_id": doc.id, "filename": doc.filename, "version": version,
+            "sensitive": doc.sensitive, "status": doc.status, "duplicate": outcome == "duplicate"}
 
 
 @router.get("/{workspace_id}/documents/{document_id}")
@@ -90,3 +97,29 @@ def get_document(workspace_id: str, document_id: str, session: SessionDep, user:
         raise HTTPException(404, "document not found")
     return {"document_id": doc.id, "filename": doc.filename, "version": doc.version,
             "sensitive": doc.sensitive, "status": doc.status}
+
+
+StoreDep = Annotated[ChunkStore, Depends(get_store)]
+
+
+@router.delete("/{workspace_id}/documents/{document_id}", status_code=204)
+def delete_document(workspace_id: str, document_id: str, session: SessionDep, user: UserDep,
+                    store: StoreDep) -> None:
+    try:
+        service.delete_document(session, store, owner=user, workspace_id=workspace_id,
+                                document_id=document_id, uploads_dir=get_settings().uploads_dir)
+    except (service.WorkspaceNotFound, service.DocumentNotFound):
+        raise HTTPException(404, "document not found")
+    except service.StoreUnavailable:
+        raise HTTPException(503, "search store unavailable; nothing was deleted")
+
+
+@router.delete("/{workspace_id}", status_code=204)
+def delete_workspace(workspace_id: str, session: SessionDep, user: UserDep, store: StoreDep) -> None:
+    try:
+        service.delete_workspace(session, store, owner=user, workspace_id=workspace_id,
+                                 uploads_dir=get_settings().uploads_dir)
+    except service.WorkspaceNotFound:
+        raise HTTPException(404, "workspace not found")
+    except service.StoreUnavailable:
+        raise HTTPException(503, "search store unavailable; nothing was deleted")

@@ -74,7 +74,7 @@ def test_corio_end_to_end_real_bge_and_qdrant(corio_chunks):
     client.delete_collection(store.collection)
     try:
         store.ensure_collection()
-        store.upsert(chunks, emb.embed_passages(texts), [bm25_document(t, 180.0) for t in texts])
+        store.upsert(chunks, emb.embed_passages(texts), [bm25_document(t, 180.0) for t in texts], 1)
         assert store.count_document("DOCCORIO") == len(chunks)
 
         # Sanity, not quality: the gold span's own words must find its page first.
@@ -88,3 +88,49 @@ def test_corio_end_to_end_real_bge_and_qdrant(corio_chunks):
         assert store.count_document("DOCCORIO") == 0
     finally:
         client.delete_collection(store.collection)
+
+
+def test_step1_definition_of_done_through_the_api(monkeypatch):
+    """Real API, real pipeline, Docker Qdrant: an uploaded PDF yields chunks with
+    page and section; deleting the workspace removes file, rows and points."""
+    from fastapi.testclient import TestClient
+    from qdrant_client import QdrantClient
+
+    from docylsis.api.main import app
+    from docylsis.config import get_settings
+    from docylsis.ingestion import pipeline
+
+    if not PDF.exists():
+        pytest.skip("CUAD not downloaded")
+    try:
+        QdrantClient(url="http://localhost:6333", timeout=3).get_collections()
+    except Exception:
+        pytest.skip("Qdrant server not running (docker compose up -d)")
+
+    monkeypatch.setenv("DOCYLSIS_QDRANT_COLLECTION", "test_step1_dod")
+    get_settings.cache_clear()
+    pipeline.default_deps.cache_clear()
+    app.dependency_overrides.clear()       # real indexer and store, not the test fakes
+    store = pipeline.default_deps().store
+    store.client.delete_collection(store.collection)
+    try:
+        client, a = TestClient(app), {"X-User": "user_a"}
+        ws = client.post("/workspaces", headers=a).json()["id"]
+        resp = client.post(f"/workspaces/{ws}/documents", headers=a, data={"sensitive": "true"},
+                           files={"file": (CORIO, PDF.read_bytes(), "application/pdf")})
+        doc = resp.json()["document_id"]   # TestClient runs the background task before returning
+        assert client.get(f"/workspaces/{ws}/documents/{doc}", headers=a).json()["status"] == "ready"
+
+        points, _ = store.client.scroll(store.collection, limit=500)
+        assert points and all(p.payload["page"] >= 1 for p in points)
+        assert {"GRANT OF RIGHTS", "TERM AND TERMINATION"} <= {p.payload["section"] for p in points}
+        assert all(p.payload["sensitive"] and p.payload["owner"] == "user_a" for p in points)
+
+        assert client.delete(f"/workspaces/{ws}", headers=a).status_code == 204
+        assert store.count("workspace_id", ws) == 0
+        assert not (get_settings().uploads_dir / ws).exists()
+        assert client.get(f"/workspaces/{ws}/documents/{doc}", headers=a).status_code == 404
+    finally:
+        store.client.delete_collection(store.collection)
+        pipeline.default_deps.cache_clear()
+        get_settings.cache_clear()

@@ -26,9 +26,9 @@ def doc_id() -> str:
     return "DOC1"
 
 
-def deps(parse=lambda _path: BLOCKS, embedder=None) -> IndexDeps:
+def deps(parse=lambda _path: BLOCKS, embedder=None, store=None) -> IndexDeps:
     return IndexDeps(parse=parse, embedder=embedder or FakeEmbedder(),
-                     store=ChunkStore(QdrantClient(location=":memory:"), "chunks", 384))
+                     store=store or ChunkStore(QdrantClient(location=":memory:"), "chunks", 384))
 
 
 def status(doc_id: str) -> str:
@@ -72,3 +72,72 @@ def test_spans_nest_under_ingest(doc_id):
     children = {r.step for r in rows if r.parent_id == root.span_id}
     assert {"ingest.chunk", "ingest.scan", "ingest.embed", "ingest.index"} <= children
     assert root.attributes["chunks"] == 2
+
+
+# --- replacement (Step 1d) ----------------------------------------------------
+
+NEW_BLOCKS = [Block(1, "list_item", "4 FEES."), Block(1, "text", "Corio pays a NEW fee."),
+              Block(3, "text", "A page that v1 did not have.")]
+
+
+def texts_in_store(store) -> list[str]:
+    return sorted(p.payload["text"] for p in store.client.scroll("chunks", limit=50)[0])
+
+
+def row(doc_id: str) -> Document:
+    with get_sessionmaker()() as s:
+        return s.get(Document, doc_id)
+
+
+def start_replacement(doc_id: str, store) -> None:
+    assert index_document(doc_id, deps(store=store)) == "ready"
+    with get_sessionmaker()() as s:
+        s.get(Document, doc_id).status = "replacing"
+        s.commit()
+
+
+def test_replacement_swaps_versions_after_indexing(doc_id, store):
+    start_replacement(doc_id, store)
+    status = index_document(doc_id, deps(parse=lambda _p: NEW_BLOCKS, store=store),
+                            new_version=2, new_hash="1" * 64)
+    assert status == "ready"
+    assert texts_in_store(store) == ["A page that v1 did not have.", "Corio pays a NEW fee."]
+    r = row(doc_id)
+    assert (r.version, r.content_hash, r.status) == (2, "1" * 64, "ready")
+
+
+def test_failed_replacement_keeps_old_version_live(doc_id, store):
+    start_replacement(doc_id, store)
+    before = texts_in_store(store)
+    status = index_document(doc_id, deps(embedder=FakeEmbedder(fail=True), store=store),
+                            new_version=2, new_hash="1" * 64)
+    assert status == "replace_failed"
+    assert texts_in_store(store) == before
+    r = row(doc_id)
+    assert (r.version, r.content_hash, r.status) == (1, "0" * 64, "replace_failed")
+
+
+def test_document_deleted_while_indexing_leaves_no_points(doc_id, store):
+    def parse_then_delete(_path):
+        with get_sessionmaker()() as s:   # the user deletes the document mid-indexing
+            s.delete(s.get(Document, doc_id))
+            s.commit()
+        return BLOCKS
+    assert index_document(doc_id, deps(parse=parse_then_delete, store=store)) == "missing"
+    assert store.count_document(doc_id) == 0
+
+
+def test_cleanup_failure_after_swap_keeps_new_version(doc_id, store, monkeypatch):
+    """Regression: a cleanup error after the commit point must not roll back the new
+    version (it once deleted the new points after the old ones were already gone)."""
+    start_replacement(doc_id, store)
+    real_delete = store.delete_points
+
+    def old_points_stuck(ids):
+        raise ConnectionError("qdrant hiccup")
+    monkeypatch.setattr(store, "delete_points", old_points_stuck)
+    status = index_document(doc_id, deps(parse=lambda _p: NEW_BLOCKS, store=store),
+                            new_version=2, new_hash="1" * 64)
+    monkeypatch.setattr(store, "delete_points", real_delete)
+    assert status == "ready" and row(doc_id).version == 2
+    assert "Corio pays a NEW fee." in texts_in_store(store)  # new version is live (old may linger)

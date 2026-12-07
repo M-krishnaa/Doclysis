@@ -39,8 +39,8 @@ class RecordingIndexer:
     def __init__(self):
         self.calls: list[str] = []
 
-    def __call__(self, document_id: str) -> str:
-        self.calls.append(document_id)
+    def __call__(self, document_id: str, **kw) -> str:
+        self.calls.append((document_id, kw) if kw else document_id)
         return "stored"
 
 
@@ -53,6 +53,21 @@ def indexer():
     app.dependency_overrides[get_indexer] = lambda: rec
     yield rec
     app.dependency_overrides.pop(get_indexer, None)
+
+
+@pytest.fixture(autouse=True)
+def store():
+    """In-memory Qdrant for every test; API deletes use it instead of Docker."""
+    from qdrant_client import QdrantClient
+
+    from docylsis.api.main import app
+    from docylsis.ingestion.pipeline import get_store
+    from docylsis.retrieval.store import ChunkStore
+
+    s = ChunkStore(QdrantClient(location=":memory:"), "chunks", 384)
+    app.dependency_overrides[get_store] = lambda: s
+    yield s
+    app.dependency_overrides.pop(get_store, None)
 
 
 class FakeEmbedder:

@@ -1,16 +1,22 @@
-"""Index one stored document: parse -> chunk -> scan -> embed -> index (Step 1c).
+"""Index one stored document: parse -> chunk -> scan -> embed -> index (Steps 1c, 1d).
 
 Runs as a background task after the upload response, because parsing alone takes
 ~35 s. The document's status tells the client where it is:
 
-    stored -> indexing -> ready
-                       -> failed   (nothing of it stays in Qdrant)
+    first upload:  stored -> indexing -> ready | failed
+    replacement:   replacing -> ready (new version live, old one gone)
+                             -> replace_failed (old version still live, untouched)
+
+Replacement follows the spec's order: index the new version first, then delete the
+old points. Point IDs include the version, so both coexist for a moment instead of
+overwriting each other. The documents row (hash, version) changes only on success.
 
 Dependencies are passed in, so tests run the real pipeline with a fake parser,
 a fake embedder and an in-memory Qdrant.
 """
 
 import logging
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -22,9 +28,10 @@ from docylsis.db.session import get_sessionmaker
 from docylsis.ingestion.chunk import chunk_blocks, embed_text
 from docylsis.ingestion.parse import Block, ParseError, parse_pdf
 from docylsis.retrieval.sparse import bm25_document
-from docylsis.retrieval.store import ChunkStore
+from docylsis.retrieval.store import ChunkStore, point_id
 from docylsis.security.scan import scan_chunks
 from docylsis.tracing import span
+from docylsis.workspace.service import document_path
 
 log = logging.getLogger(__name__)
 
@@ -36,32 +43,41 @@ class IndexDeps:
     store: ChunkStore
 
 
-def document_path(doc: Document, uploads_dir: Path) -> Path:
-    return uploads_dir / doc.workspace_id / doc.id / doc.filename
-
-
-def _set_status(document_id: str, status: str) -> None:
+def _update(document_id: str, **fields) -> bool:
+    """Set fields on the row. False if the row is gone (deleted while indexing)."""
     with get_sessionmaker()() as s:
         doc = s.get(Document, document_id)
-        if doc is not None:
-            doc.status = status
-            s.commit()
+        if doc is None:
+            return False
+        for k, v in fields.items():
+            setattr(doc, k, v)
+        s.commit()
+        return True
 
 
-def index_document(document_id: str, deps: IndexDeps) -> str:
-    """Returns the final status. Never raises: it runs where nobody could catch it."""
+def index_document(document_id: str, deps: IndexDeps, new_version: int | None = None,
+                   new_hash: str | None = None) -> str:
+    """Index a document, or with new_version/new_hash replace it. Returns the final
+    status. Never raises: it runs where nobody could catch it."""
     settings = get_settings()
     with get_sessionmaker()() as s:
         doc = s.get(Document, document_id)
         if doc is None:
             log.warning("index_document: %s no longer exists", document_id)
             return "missing"
-        doc.status = "indexing"
-        s.commit()
+        replacing = new_version is not None
+        version = new_version if replacing else doc.version
+        if not replacing:
+            doc.status = "indexing"
+            s.commit()
 
-    with span("ingest", document_id=document_id, sensitive=doc.sensitive) as attrs:
+    old_ids = deps.store.point_ids(document_id) if replacing else []
+    new_ids: list[str] = []
+    path = document_path(settings.uploads_dir, doc.workspace_id, doc.id, version, doc.filename)
+    with span("ingest", document_id=document_id, version=version, replacing=replacing,
+              sensitive=doc.sensitive) as attrs:
         try:
-            blocks = deps.parse(document_path(doc, settings.uploads_dir))
+            blocks = deps.parse(path)
             chunks = chunk_blocks(
                 blocks, document_id=doc.id, workspace_id=doc.workspace_id, owner=doc.owner,
                 filename=doc.filename, sensitive=doc.sensitive,
@@ -69,6 +85,7 @@ def index_document(document_id: str, deps: IndexDeps) -> str:
                 max_words=settings.chunk_max_words, overlap_words=settings.chunk_overlap_words,
             )
             chunks = scan_chunks(chunks)
+            new_ids = [point_id(c.chunk_id, version) for c in chunks]
             texts = [embed_text(c) for c in chunks]
 
             with span("ingest.embed", chunks=len(texts)) as emb:
@@ -78,21 +95,54 @@ def index_document(document_id: str, deps: IndexDeps) -> str:
 
             with span("ingest.index", chunks=len(chunks)):
                 deps.store.ensure_collection()
-                deps.store.upsert(chunks, dense, sparse)
-            status = "ready"
-            attrs["chunks"] = len(chunks)
+                deps.store.upsert(chunks, dense, sparse, version)
+
+            # Commit point: the row now names the new version.
+            fields = dict(version=version, content_hash=new_hash) if replacing else {}
+            alive = _update(document_id, status="ready", **fields)
         except Exception as exc:
-            status = "failed"
             attrs.update(failed=True, error_type=type(exc).__name__,
                          reason=str(exc) if isinstance(exc, ParseError) else "internal error")
-            log.exception("indexing %s failed", document_id)
-            try:  # a failure halfway through upsert must not leave stray chunks
-                deps.store.delete_document(document_id)
+            log.exception("indexing %s v%s failed", document_id, version)
+            try:  # a failure halfway through upsert must not leave stray points
+                deps.store.delete_points(new_ids)
             except Exception:
-                log.exception("cleanup of %s in Qdrant failed", document_id)
+                log.exception("cleanup of %s v%s in Qdrant failed", document_id, version)
+            if replacing:  # the old version stays live; drop the new file
+                shutil.rmtree(path.parent, ignore_errors=True)
+                status = "replace_failed" if old_ids else "failed"
+            else:
+                status = "failed"
+            _update(document_id, status=status)
+            return status
 
-    _set_status(document_id, status)
-    return status
+        if not alive:  # deleted while we indexed: take our points back out
+            deps.store.delete_points(new_ids)
+            attrs["deleted_meanwhile"] = True
+            return "missing"
+        attrs["chunks"] = len(chunks)
+
+        # After the commit point nothing is rolled back. A cleanup failure here
+        # leaves old points (duplicates by chunk_id) or old files, never zero chunks.
+        if replacing:
+            with span("ingest.swap", old_points=len(old_ids)) as swap:
+                try:
+                    deps.store.delete_points(old_ids)
+                    _remove_other_versions(settings.uploads_dir, doc, keep=version)
+                except Exception:
+                    swap["cleanup_failed"] = True
+                    log.exception("cleanup of old version of %s failed", document_id)
+    return "ready"
+
+
+def _remove_other_versions(uploads_dir: Path, doc: Document, keep: int) -> None:
+    doc_dir = uploads_dir / doc.workspace_id / doc.id
+    if not doc_dir.exists():
+        return
+    keep_dir = document_path(uploads_dir, doc.workspace_id, doc.id, keep, doc.filename).parent
+    for p in doc_dir.iterdir():
+        if p != keep_dir:
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
 
 
 @lru_cache
@@ -107,6 +157,11 @@ def default_deps() -> IndexDeps:
                      store=ChunkStore(client, s.qdrant_collection, DIM))
 
 
-def get_indexer() -> Callable[[str], str]:
+def get_indexer() -> Callable[..., str]:
     """FastAPI dependency. Tests override it, so no request ever loads real models there."""
-    return lambda document_id: index_document(document_id, default_deps())
+    return lambda document_id, **kw: index_document(document_id, default_deps(), **kw)
+
+
+def get_store() -> ChunkStore:
+    """FastAPI dependency for deletes. Opens no model, only the Qdrant client."""
+    return default_deps().store

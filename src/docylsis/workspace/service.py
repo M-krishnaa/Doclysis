@@ -1,4 +1,5 @@
-"""Workspaces and document upload (Step 1a): ownership, validation, safe storage.
+"""Workspaces and documents (Steps 1a, 1d): ownership, validation, safe storage,
+replacement and deletion.
 
 Everything here is plain functions over a SQLAlchemy session, so the API layer
 only translates HTTP <-> these calls and the logic is testable without HTTP.
@@ -6,8 +7,14 @@ only translates HTTP <-> these calls and the logic is testable without HTTP.
 Upload flow:
     owned workspace? -> validate (name, type, size) -> hash -> same name already here?
         same hash      -> no-op, return the existing row
-        different hash -> 409 until Step 1d adds replacement
+        different hash -> write the new version's file, status "replacing"; the caller
+                          schedules indexing, which swaps versions only on success
         new name       -> write file, insert row (file removed again if the insert fails)
+
+Files live at uploads/<workspace>/<document>/v<version>/<filename>.
+
+Delete order: Qdrant points -> database rows -> files. If Qdrant fails, nothing is
+deleted (StoreUnavailable), so a search point never outlives its database row.
 """
 
 import hashlib
@@ -34,9 +41,34 @@ class UploadRejected(Exception):
         self.reason = reason
 
 
+class StoreUnavailable(Exception):
+    """The search store could not delete; nothing else was deleted either."""
+
+
+class DocumentNotFound(Exception):
+    """Missing document, or one in a workspace the caller does not own."""
+
+
 class WorkspaceNotFound(Exception):
     """Raised for a missing workspace AND for one owned by someone else,
     so a caller cannot probe which workspace IDs exist."""
+
+
+# Statuses during which a document's files and points are still being written.
+BUSY_STATUSES = {"stored", "indexing", "replacing"}
+
+
+def document_path(uploads_dir: Path, workspace_id: str, document_id: str, version: int,
+                  filename: str) -> Path:
+    path = uploads_dir / workspace_id / document_id / f"v{version}" / filename
+    legacy = uploads_dir / workspace_id / document_id / filename  # Step 1a layout
+    if version == 1 and not path.exists() and legacy.exists():
+        return legacy
+    return path
+
+
+def content_hash(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def new_id(prefix: str) -> str:
@@ -107,35 +139,49 @@ def upload_document(
     sensitive: bool,
     uploads_dir: Path,
     max_bytes: int,
-) -> tuple[Document, bool]:
-    """Store one uploaded PDF. Returns (document, duplicate)."""
+) -> tuple[Document, str]:
+    """Store one uploaded PDF. Returns (document, outcome), outcome one of
+    "new", "duplicate", "replace". For "replace" the row still describes the old
+    version; doc.version + 1 is the new one."""
     ws = get_owned_workspace(session, owner, workspace_id)
 
     with span("ingest.validate", size_bytes=len(data)):
         name = safe_filename(filename)
         validate_pdf_bytes(data, max_bytes)
-        content_hash = hashlib.sha256(data).hexdigest()
+        digest = content_hash(data)
 
-    with span("ingest.store", workspace_id=ws.id, content_hash=content_hash[:12]) as attrs:
+    with span("ingest.store", workspace_id=ws.id, content_hash=digest[:12]) as attrs:
         existing = session.scalar(
             select(Document).where(Document.workspace_id == ws.id, Document.filename == name)
         )
         if existing is not None:
             attrs["document_id"] = existing.id
-            if existing.content_hash == content_hash:
-                attrs["duplicate"] = True
-                return existing, True
-            raise UploadRejected(409, "a different file with this name exists; "
-                                      "replacing documents arrives in step 1d")
+            if existing.content_hash == digest:
+                attrs["outcome"] = "duplicate"
+                return existing, "duplicate"
+            if existing.status in BUSY_STATUSES:
+                raise UploadRejected(409, "this document is still being processed; try again when it is ready")
+            new_version = existing.version + 1
+            path = document_path(uploads_dir, ws.id, existing.id, new_version, name)
+            _write_atomic(path, data)
+            existing.status = "replacing"
+            try:
+                session.commit()
+            except BaseException:
+                session.rollback()
+                shutil.rmtree(path.parent, ignore_errors=True)
+                raise
+            attrs.update(outcome="replace", new_version=new_version)
+            return existing, "replace"
 
         doc = Document(id=new_id("DOC"), workspace_id=ws.id, owner=owner, filename=name,
-                       content_hash=content_hash, version=1, sensitive=sensitive,
+                       content_hash=digest, version=1, sensitive=sensitive,
                        status="stored")
-        attrs.update(document_id=doc.id, duplicate=False, sensitive=sensitive)
+        attrs.update(document_id=doc.id, outcome="new", sensitive=sensitive)
 
         doc_dir = uploads_dir / ws.id / doc.id
         try:
-            _write_atomic(doc_dir / name, data)
+            _write_atomic(document_path(uploads_dir, ws.id, doc.id, 1, name), data)
             session.add(doc)
             session.commit()
         except IntegrityError:
@@ -146,7 +192,53 @@ def upload_document(
             session.rollback()
             shutil.rmtree(doc_dir, ignore_errors=True)  # no orphan files without a row
             raise
-        return doc, False
+        return doc, "new"
+
+
+# --- delete -----------------------------------------------------------------
+
+def delete_document(session: Session, store, *, owner: str, workspace_id: str, document_id: str,
+                    uploads_dir: Path) -> None:
+    ws = get_owned_workspace(session, owner, workspace_id)
+    doc = session.get(Document, document_id)
+    if doc is None or doc.workspace_id != ws.id:
+        raise DocumentNotFound(document_id)
+    with span("delete.document", workspace_id=ws.id, document_id=doc.id) as attrs:
+        attrs["points"] = _delete_points(lambda: store.count_document(doc.id),
+                                         lambda: store.delete_document(doc.id))
+        session.delete(doc)
+        session.commit()
+        attrs["files"] = _remove_tree(uploads_dir / ws.id / doc.id)
+
+
+def delete_workspace(session: Session, store, *, owner: str, workspace_id: str,
+                     uploads_dir: Path) -> None:
+    ws = get_owned_workspace(session, owner, workspace_id)
+    with span("delete.workspace", workspace_id=ws.id) as attrs:
+        attrs["points"] = _delete_points(lambda: store.count("workspace_id", ws.id),
+                                         lambda: store.delete_workspace(ws.id))
+        attrs["documents"] = session.query(Document).filter_by(workspace_id=ws.id).delete()
+        session.delete(ws)
+        session.commit()
+        attrs["files"] = _remove_tree(uploads_dir / ws.id)
+
+
+def _delete_points(count, delete) -> int:
+    try:
+        n = count()
+        delete()
+        return n
+    except Exception as exc:
+        raise StoreUnavailable(str(exc)) from exc
+
+
+def _remove_tree(path: Path) -> int:
+    """Delete a folder; returns how many files it held. Missing folder is fine."""
+    if not path.exists():
+        return 0
+    n = sum(1 for p in path.rglob("*") if p.is_file())
+    shutil.rmtree(path)
+    return n
 
 
 def _write_atomic(path: Path, data: bytes) -> None:

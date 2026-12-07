@@ -3,8 +3,9 @@
     dense : BGE-small, 384 dims, cosine
     bm25  : sparse, values from retrieval/sparse.py, IDF added by Qdrant (modifier=IDF)
 
-Point IDs are UUIDs derived from chunk_id, so indexing the same chunk twice
-overwrites it instead of creating a duplicate.
+Point IDs are UUIDs derived from chunk_id AND document version. Indexing the same
+version twice overwrites it; a replacement (new version) gets new IDs, so it can be
+indexed next to the old version before the old points are deleted (spec section 3).
 """
 
 import uuid
@@ -18,8 +19,8 @@ _POINT_NAMESPACE = uuid.UUID("6f1c2a8e-0d3b-4c5a-9e7f-1a2b3c4d5e6f")
 _BOOL_FIELDS = {"injection_detected", "sensitive"}
 
 
-def point_id(chunk_id: str) -> str:
-    return str(uuid.uuid5(_POINT_NAMESPACE, chunk_id))
+def point_id(chunk_id: str, version: int) -> str:
+    return str(uuid.uuid5(_POINT_NAMESPACE, f"{chunk_id}@v{version}"))
 
 
 def _match(key: str, value) -> models.FieldCondition:
@@ -46,12 +47,12 @@ class ChunkStore:
                 self.client.create_payload_index(self.collection, field, field_schema=schema)
 
     def upsert(self, chunks: list[ChunkPayload], dense: list[list[float]],
-               sparse: list[tuple[list[int], list[float]]]) -> None:
+               sparse: list[tuple[list[int], list[float]]], version: int) -> None:
         if not (len(chunks) == len(dense) == len(sparse)):
             raise ValueError("chunks, dense and sparse must have the same length")
         points = [
             models.PointStruct(
-                id=point_id(c.chunk_id),
+                id=point_id(c.chunk_id, version),
                 vector={"dense": d, "bm25": models.SparseVector(indices=s[0], values=s[1])},
                 payload=c.model_dump(),
             )
@@ -59,13 +60,40 @@ class ChunkStore:
         ]
         self.client.upsert(self.collection, points=points, wait=True)
 
+    def _delete_where(self, key: str, value: str) -> None:
+        # wait=True: return only once Qdrant has applied the delete.
+        if self.client.collection_exists(self.collection):
+            flt = models.Filter(must=[_match(key, value)])
+            self.client.delete(self.collection, points_selector=models.FilterSelector(filter=flt), wait=True)
+
     def delete_document(self, document_id: str) -> None:
-        self.client.delete(
-            self.collection,
-            points_selector=models.FilterSelector(filter=models.Filter(must=[_match("document_id", document_id)])),
-            wait=True,
-        )
+        self._delete_where("document_id", document_id)
+
+    def delete_workspace(self, workspace_id: str) -> None:
+        self._delete_where("workspace_id", workspace_id)
+
+    def delete_points(self, ids: list[str]) -> None:
+        if ids:
+            self.client.delete(self.collection, points_selector=models.PointIdsList(points=ids), wait=True)
+
+    def point_ids(self, document_id: str) -> list[str]:
+        """IDs of every point of a document, all versions (used before a replacement)."""
+        if not self.client.collection_exists(self.collection):
+            return []
+        flt = models.Filter(must=[_match("document_id", document_id)])
+        ids, offset = [], None
+        while True:
+            points, offset = self.client.scroll(self.collection, scroll_filter=flt, limit=256, offset=offset,
+                                                with_payload=False, with_vectors=False)
+            ids += [str(p.id) for p in points]
+            if offset is None:
+                return ids
+
+    def count(self, key: str, value: str) -> int:
+        if not self.client.collection_exists(self.collection):
+            return 0
+        flt = models.Filter(must=[_match(key, value)])
+        return self.client.count(self.collection, count_filter=flt, exact=True).count
 
     def count_document(self, document_id: str) -> int:
-        flt = models.Filter(must=[_match("document_id", document_id)])
-        return self.client.count(self.collection, count_filter=flt, exact=True).count
+        return self.count("document_id", document_id)

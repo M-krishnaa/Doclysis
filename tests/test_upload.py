@@ -1,3 +1,5 @@
+import hashlib
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
@@ -53,7 +55,7 @@ def test_upload_stores_row_file_and_spans(client):
         doc = s.get(Document, body["document_id"])
         assert doc.owner == "user_a" and doc.workspace_id == ws and len(doc.content_hash) == 64
         spans = {r.step: r for r in s.scalars(select(Span).where(Span.request_id == "up-1"))}
-    stored = get_settings().uploads_dir / ws / doc.id / CUAD_NAME
+    stored = get_settings().uploads_dir / ws / doc.id / "v1" / CUAD_NAME
     assert stored.read_bytes() == PDF
     assert {"ingest.validate", "ingest.store"} <= set(spans)
     assert spans["ingest.store"].attributes["document_id"] == doc.id
@@ -69,12 +71,33 @@ def test_same_file_again_is_noop(client):
     assert count_documents() == 1
 
 
-def test_same_name_new_content_rejected_until_step_1d(client):
+def set_status(doc_id: str, status: str) -> None:
+    with get_sessionmaker()() as s:
+        s.get(Document, doc_id).status = status
+        s.commit()
+
+
+def test_same_name_new_content_starts_replacement(client, indexer):
     ws = make_workspace(client)
-    upload(client, ws)
-    resp = upload(client, ws, data=PDF + b"changed")
-    assert resp.status_code == 409
+    doc_id = upload(client, ws).json()["document_id"]
+    set_status(doc_id, "ready")
+    new = PDF + b"changed"
+    resp = upload(client, ws, data=new)
+    assert resp.status_code == 202
+    assert resp.json()["version"] == 2 and resp.json()["status"] == "replacing"
     assert count_documents() == 1
+    assert indexer.calls[-1] == (doc_id, {"new_version": 2, "new_hash": hashlib.sha256(new).hexdigest()})
+    v2 = get_settings().uploads_dir / ws / doc_id / "v2" / "contract.pdf"
+    assert v2.read_bytes() == new
+    with get_sessionmaker()() as s:  # row still describes v1 until indexing succeeds
+        assert s.get(Document, doc_id).version == 1
+
+
+def test_replacement_refused_while_busy(client):
+    ws = make_workspace(client)
+    upload(client, ws)                                   # status "stored": not indexed yet
+    resp = upload(client, ws, data=PDF + b"changed")
+    assert resp.status_code == 409 and count_documents() == 1
 
 
 # --- validation ------------------------------------------------------------------

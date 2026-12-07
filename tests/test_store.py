@@ -17,16 +17,15 @@ def make_chunk(doc: str, n: int, text: str) -> ChunkPayload:
 
 
 @pytest.fixture
-def store() -> ChunkStore:
-    s = ChunkStore(QdrantClient(location=":memory:"), "chunks", 384)
-    s.ensure_collection()
-    return s
+def store(store) -> ChunkStore:  # the conftest in-memory store, collection created
+    store.ensure_collection()
+    return store
 
 
-def add(store: ChunkStore, chunks: list[ChunkPayload]) -> None:
+def add(store: ChunkStore, chunks: list[ChunkPayload], version: int = 1) -> None:
     emb = FakeEmbedder()
     texts = [c.text for c in chunks]
-    store.upsert(chunks, emb.embed_passages(texts), [bm25_document(t, 10.0) for t in texts])
+    store.upsert(chunks, emb.embed_passages(texts), [bm25_document(t, 10.0) for t in texts], version)
 
 
 def test_collection_has_both_vectors(store):
@@ -61,7 +60,7 @@ def test_upsert_is_idempotent_and_keeps_payload(store):
     add(store, [chunk])
     add(store, [chunk])
     assert store.count_document("DOC1") == 1
-    point = store.client.retrieve("chunks", [point_id(chunk.chunk_id)])[0]
+    point = store.client.retrieve("chunks", [point_id(chunk.chunk_id, 1)])[0]
     assert ChunkPayload(**point.payload) == chunk
 
 
@@ -82,4 +81,23 @@ def test_bm25_search_finds_the_keyword_chunk(store):
 
 def test_length_mismatch_rejected(store):
     with pytest.raises(ValueError):
-        store.upsert([make_chunk("DOC1", 1, "a")], [], [])
+        store.upsert([make_chunk("DOC1", 1, "a")], [], [], 1)
+
+
+def test_versions_coexist_and_old_ids_can_be_deleted(store):
+    add(store, [make_chunk("DOC1", 1, "old")], version=1)
+    old_ids = store.point_ids("DOC1")
+    add(store, [make_chunk("DOC1", 1, "new")], version=2)   # same chunk_id, new point
+    assert store.count_document("DOC1") == 2
+    store.delete_points(old_ids)
+    (point,) = store.client.scroll("chunks", limit=5)[0]
+    assert point.payload["text"] == "new"
+
+
+def test_delete_workspace_and_missing_collection(store):
+    add(store, [make_chunk("DOC1", 1, "a")])
+    store.delete_workspace("WS1")
+    assert store.count("workspace_id", "WS1") == 0
+    empty = ChunkStore(store.client, "never_created", 384)
+    empty.delete_document("X")      # no collection: nothing to do, no error
+    assert empty.point_ids("X") == [] and empty.count_document("X") == 0
