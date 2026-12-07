@@ -92,6 +92,15 @@ def summarize(results: dict[str, list[dict]], baseline: str = "dense") -> dict:
     return out
 
 
+def gold_names(items: list[GoldItem]) -> set[str]:
+    return {e.document for i in items for e in i.evidence}
+
+
+def file_sha(path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+
+
 def git_sha() -> str:
     try:
         sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True,
@@ -126,8 +135,6 @@ def print_report(summary: dict) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--split", choices=["dev", "test"], default="dev")
-    ap.add_argument("--docs", type=int, default=50, help="corpus size: gold contracts + random distractors")
-    ap.add_argument("--seed", type=int, default=13)
     ap.add_argument("--arms", default=",".join(ARMS))
     ap.add_argument("--rerank-depths", default=None, help="comma list, e.g. 20,30,50,100 (default: setting)")
     args = ap.parse_args()
@@ -140,8 +147,10 @@ def main() -> int:
     items = [i for i in all_items if i.split == args.split and i.answerable]
     deps = default_deps()
 
-    print(f"Loading corpus ({args.docs} documents, seed {args.seed})...")
-    corpus = corpus_mod.load(corpus_mod.choose(all_items, args.docs, args.seed), deps, args.seed)
+    distractors = corpus_mod.read_distractors()
+    paths = corpus_mod.choose(all_items, distractors)
+    print(f"Loading corpus ({len(paths)} documents: gold + {len(paths) - len(gold_names(all_items))} distractors)...")
+    corpus = corpus_mod.load(paths, deps)
     gold_docs = {safe_filename(e.document) for i in all_items for e in i.evidence}
     if missing := gold_docs - set(corpus.documents):
         raise SystemExit(f"gold documents failed to index: {sorted(missing)}")
@@ -163,7 +172,7 @@ def main() -> int:
     print_report(summary)
 
     config = {"split": args.split, "arms": arms, "questions": len(items), "corpus_docs": len(corpus.documents),
-              "corpus_failed": len(corpus.failed), "seed": args.seed, "k": settings.retrieval_k,
+              "corpus_failed": len(corpus.failed), "distractors_file_sha": file_sha(corpus_mod.DISTRACTORS), "k": settings.retrieval_k,
               "candidates": settings.retrieval_candidates, "rrf_k": settings.rrf_k,
               "rerank_model": settings.rerank_model, "rerank_depths": depths,
               "embedding_model": settings.embedding_model, "chunk_max_words": settings.chunk_max_words,

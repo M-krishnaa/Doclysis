@@ -1,28 +1,34 @@
-"""Experiment corpus: every gold contract plus random CUAD distractors (fixed seed),
-loaded through the normal upload path (spec section 8: shared rules).
+"""Experiment corpus: every gold contract plus a frozen list of CUAD distractors
+(eval/gold/distractors.txt), loaded through the normal upload path (spec section 8).
 
-With only the gold contracts, retrieval is too easy (every answer is in one of 8
-documents). Distractors from the same corpus make the arms work for it.
+With only the gold contracts, retrieval is too easy (every answer is in one of a few
+documents). Distractors from the same corpus make the arms work for it. The list is
+frozen, not drawn per run, so adding gold questions never changes which distractors
+are in the corpus; a distractor that becomes a gold contract simply counts as gold.
 
-State lives in eval/runs/corpus_<seed>_<n>.json (not committed): the workspace ID
-and document IDs, so the next run reuses the indexed corpus. The parse cache makes
-re-indexing fast if Qdrant is ever wiped.
+The workspace is reconciled on every load: documents no longer on the list are
+deleted, so the indexed corpus is always exactly gold + distractors.
+
+State lives in eval/runs/corpus.json (not committed): the workspace ID and document
+IDs, so the next run reuses the indexed corpus.
 """
 
 import json
-import random
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from docylsis.config import get_settings
-from docylsis.db.models import Workspace
+from docylsis.db.models import Document, Workspace
 from docylsis.db.session import get_sessionmaker
 from docylsis.ingestion.pipeline import IndexDeps, index_document
-from docylsis.workspace.service import UploadRejected, create_workspace, upload_document
+from docylsis.workspace.service import (UploadRejected, create_workspace, delete_document,
+                                       safe_filename, upload_document)
 from eval.gold.validate_gold import CUAD_PDF, GoldItem
 
 RUNS_DIR = Path(__file__).resolve().parent / "runs"
+DISTRACTORS = Path(__file__).resolve().parent / "gold" / "distractors.txt"
+STATE = RUNS_DIR / "corpus.json"
 OWNER = "eval"
 
 
@@ -34,27 +40,26 @@ class Corpus:
     failed: dict[str, str]      # CUAD filename -> reason
 
 
-def choose(items: list[GoldItem], n_total: int, seed: int, pdf_dir: Path = CUAD_PDF) -> list[Path]:
+def read_distractors(path: Path = DISTRACTORS) -> list[str]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [ln.strip() for ln in lines if ln.strip() and not ln.startswith("#")]
+
+
+def choose(items: list[GoldItem], distractors: list[str], pdf_dir: Path = CUAD_PDF) -> list[Path]:
+    """Gold contracts first, then the distractors that are not gold."""
     by_name = {p.name: p for p in sorted(pdf_dir.rglob("*")) if p.suffix.lower() == ".pdf"}
     gold = sorted({e.document for i in items for e in i.evidence})
-    missing = [g for g in gold if g not in by_name]
+    wanted = gold + [d for d in distractors if d not in set(gold)]
+    missing = [n for n in wanted if n not in by_name]
     if missing:
-        raise FileNotFoundError(f"gold documents not in CUAD: {missing}")
-    others = sorted(set(by_name) - set(gold))
-    if n_total < len(gold) or n_total - len(gold) > len(others):
-        raise ValueError(f"n_total must be between {len(gold)} and {len(gold) + len(others)}")
-    picked = random.Random(seed).sample(others, n_total - len(gold))
-    return [by_name[n] for n in gold + sorted(picked)]
+        raise FileNotFoundError(f"not in CUAD: {missing}")
+    return [by_name[n] for n in wanted]
 
 
-def _state_path(seed: int, n_total: int) -> Path:
-    return RUNS_DIR / f"corpus_{seed}_{n_total}.json"
-
-
-def load(paths: list[Path], deps: IndexDeps, seed: int, owner: str = OWNER) -> Corpus:
-    """Upload and index every path (skipping ones already ready). Safe to re-run."""
+def load(paths: list[Path], deps: IndexDeps, owner: str = OWNER, state_path: Path = STATE) -> Corpus:
+    """Upload and index every path (skipping ones already ready), then delete workspace
+    documents that are not in paths. Safe to re-run; resumes after a crash."""
     settings = get_settings()
-    state_path = _state_path(seed, len(paths))
     with get_sessionmaker()() as s:
         ws_id = None
         if state_path.exists():
@@ -65,7 +70,7 @@ def load(paths: list[Path], deps: IndexDeps, seed: int, owner: str = OWNER) -> C
             ws_id = create_workspace(s, owner).id
 
     documents, failed = {}, {}
-    RUNS_DIR.mkdir(exist_ok=True)
+    state_path.parent.mkdir(exist_ok=True)
 
     def save_state() -> None:  # after every document, so a killed run resumes here
         state_path.write_text(json.dumps({"workspace_id": ws_id, "documents": documents, "failed": failed},
@@ -91,5 +96,13 @@ def load(paths: list[Path], deps: IndexDeps, seed: int, owner: str = OWNER) -> C
         print(f"  [{n:>3}/{len(paths)}] {status:<7} {time.perf_counter() - start:6.0f}s  {path.name[:70]}",
               flush=True)
 
+    wanted = {safe_filename(p.name) for p in paths}
+    with get_sessionmaker()() as s:
+        extra = [(d.id, d.filename) for d in s.query(Document).filter_by(workspace_id=ws_id)
+                 if d.filename not in wanted]
+        for doc_id, name in extra:
+            delete_document(s, deps.store, owner=owner, workspace_id=ws_id, document_id=doc_id,
+                            uploads_dir=settings.uploads_dir, cache_dir=settings.cache_dir)
+            print(f"  removed (no longer in the corpus): {name[:70]}", flush=True)
     return Corpus(ws_id, owner, documents, failed)
 
