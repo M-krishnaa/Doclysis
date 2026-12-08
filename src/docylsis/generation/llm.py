@@ -64,6 +64,10 @@ class OllamaClient:
             # the socket timeout bounds the wait for each line; stop_at bounds the whole call
             with urllib.request.urlopen(req, timeout=self.deadline) as resp:
                 for line in resp:
+                    # checked on every line, blank ones too: a stalled server that only sends
+                    # keep-alive blank lines once held a call for 11 minutes past a 120 s deadline
+                    if time.monotonic() > stop_at:
+                        raise DegenerateOutput(f"no complete reply within {self.deadline:.0f} s")
                     if not line.strip():
                         continue
                     data = json.loads(line)

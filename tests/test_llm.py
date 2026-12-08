@@ -160,3 +160,17 @@ def test_ollama_errors_in_stream(monkeypatch):
     _ollama(monkeypatch, [{"message": {"content": "x"}}])            # stream cut off
     with pytest.raises(LLMError):
         _call()
+
+
+def test_ollama_deadline_holds_when_the_server_sends_only_blank_lines(monkeypatch):
+    """Experiment 2: a stalled call ran 11 minutes past a 120 s deadline."""
+    clock = iter(range(0, 10_000, 50))
+    monkeypatch.setattr("docylsis.generation.llm.time.monotonic", lambda: next(clock))
+
+    def urlopen(req, timeout):
+        s = io.BytesIO(b"\n" * 100)
+        s.__iter__ = None
+        return s
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    with pytest.raises(DegenerateOutput):
+        _call(OllamaClient("qwen", deadline=120))

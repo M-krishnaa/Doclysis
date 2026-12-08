@@ -19,9 +19,22 @@ All numbers measured on this laptop (i5-13420H, RTX 3050 4 GB, 16 GB RAM) over 5
 
 nDCG@10 rose from 0.42 to 0.57 (dev: 0.34 to 0.54). On 17 questions, the paired 95% interval for the gain is [-0.00, +0.29], so it is not significant. Keyword questions gain most (0.63 → 0.93). Full table, failure analysis: `docs/results/01-retrieval.md`.
 
-### 2. Adaptive routing: local vs. remote vs. router
+### 2. Adaptive routing: small model, strong model, or router (52 questions)
 
-*Not yet measured.* The experiment (always local, always remote, router with one escalation; correctness, citation validity, latency, cost, % local) needs an Anthropic API key and is the last step of the build. Sensitive-document routing is tested deterministically: **no sensitive chunk ever reaches the remote model** (`tests/test_privacy.py`, `tests/test_ask.py`).
+Small tier qwen2.5:3b; strong tier qwen3.5:9b on the same laptop (no API credit, so the strong model replaces Claude in the router's remote slot; decision note 029).
+
+| arm | correct | strong-model calls | strong input tokens | latency mean / P95 |
+|---|---|---|---|---|
+| always small | 19 / 52 (37%) | 0 | 0 | 5.3 / 11.5 s |
+| always strong | 27 / 52 (52%) | 33 | 58,190 | 26.4 / 75.7 s |
+| **adaptive** (router + one escalation) | **22 / 52 (42%)** | **13** | **20,282** | **17.7 / 65.4 s** |
+
+- **Adaptive kept 81% of always-strong's correct answers with 61% fewer strong-model calls and 65% fewer strong-model tokens**, and cut mean latency by a third. The gap to always strong (-0.10, 95% interval [-0.19, +0.02]) is not significant at this size; strong vs. small (+0.15 [+0.02, +0.29]) is.
+- 61% of the questions that reached a model were handled by the small model alone. **Escalation after a failed verification did the work**: 10 escalations, 5 correct answers. The keyword routing rules sent only 3 questions straight to the strong model.
+- Sensitive documents: 17 questions over 3 sensitive and 3 normal contracts, **0 sensitive chunks sent to the strong tier**; privacy kept 10 of them local.
+- Latency excludes one question where a deadline bug let a stalled call run 11 minutes (fixed, with a test); correctness was scored automatically (90% agreement with 20 hand-checked labels).
+
+Details, the as-measured numbers and limits: `docs/results/02-routing.md`.
 
 ### 3. Security: 48 attacks, three defense levels (local model, 3 repeats each)
 
@@ -46,7 +59,7 @@ Details and limits: `docs/results/03-security.md`. Threat model: `docs/threat-mo
 | Evidence gate (abstain when retrieval is weak) | balanced accuracy 0.79 on test (3 of 4 unanswerable refused, 3 answerable refused) | decision note 019 |
 | Verifier on local answers | 14 of 17 dev answers pass; 3 fail because the quote is not in the cited chunk | decision note 022 |
 | Analyze mode (field extraction, 6 contracts) | 6 of 15 present fields correct, 13 of 15 absent fields left empty, 166 s | decision note 026 |
-| Local model | qwen2.5:3b, mean 8.4 s per answer, max 22.7 s | `scripts/ask.py --gold-split dev` |
+| Local models | qwen2.5:3b about 5 s per answer; qwen3.5:9b about 30 s (partly on CPU, 4 GB GPU) | experiment 2 |
 
 ## How it works
 
@@ -106,6 +119,7 @@ CUAD v1 (CC BY 4.0, The Atticus Project) is downloaded locally and never committ
 ```powershell
 uv run python scripts/download_cuad.py
 uv run python -m eval.run_retrieval --split test       # experiment 1 (loads the 50-contract corpus once)
+uv run python -m eval.run_routing                      # experiment 2, about 65 minutes (needs qwen3.5:9b)
 uv run python -m eval.run_security                     # experiment 3, about 35 minutes
 uv run python -m eval.run_analyze                      # analyze mode
 uv run python scripts/ask.py --gold-split dev          # Ask on the dev questions
@@ -139,6 +153,7 @@ docs/results/     experiment write-ups
 - The verifier is lexical: it proves the quote exists and is related to the claim, not that the claim is a correct reading.
 - Prompt Guard 2 22M does not catch indirect injection in contract text (measured above).
 - No login: the caller names itself in an `X-User` header. Single machine: SQLite, local Qdrant, local file storage.
+- The strong tier in the routing experiment is a 9B local model, not Claude: the Claude client is built and tested but unmeasured.
 - No random or oracle routing baselines in v1.
 
 ## Future work
