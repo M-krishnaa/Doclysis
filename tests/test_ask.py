@@ -9,7 +9,7 @@ from docylsis.config import get_settings
 from docylsis.db.models import Span
 from docylsis.db.session import get_sessionmaker
 from docylsis.generation.ask import ANSWER_SCHEMA, AskDeps, ask, get_ask_deps
-from docylsis.generation.llm import LLMError
+from docylsis.generation.llm import DegenerateOutput, LLMError
 from docylsis.retrieval.search import Retriever
 from tests.conftest import FakeEmbedder, FakeLLM, FakeReranker
 from tests.test_search import chunk, index
@@ -48,7 +48,7 @@ def test_answer_with_citations_from_chunk_records(retriever):
 
 
 def test_prompt_has_delimited_sources_and_only_own_chunks(retriever):
-    llm = FakeLLM(reply(("x", [GOOD], "notice")))
+    llm = FakeLLM(reply(("x", [GOOD], "with thirty days notice")))
     run(retriever, llm)
     system, user = llm.calls[0]
     assert system["role"] == "system" and "untrusted" in system["content"]
@@ -57,11 +57,18 @@ def test_prompt_has_delimited_sources_and_only_own_chunks(retriever):
     assert llm.kwargs["num_ctx"] == get_settings().local_num_ctx     # always sent explicitly
 
 
-def test_cited_id_outside_context_is_not_a_citation(retriever):
-    llm = FakeLLM(reply(("x", [GOOD, "DB1_P001_C01", "MADE_UP"], "notice")))
-    claim = run(retriever, llm).claims[0]
-    assert [c.chunk_id for c in claim.citations] == [GOOD]
-    assert claim.unknown_chunk_ids == ("DB1_P001_C01", "MADE_UP")
+def test_cited_id_outside_context_fails_verification(retriever):
+    llm = FakeLLM(reply(("x", [GOOD, "DB1_P001_C01", "MADE_UP"], "with thirty days notice")))
+    r = run(retriever, llm)
+    assert (r.status, r.reason, r.claims) == ("abstained", "verification_failed", [])
+    assert [(f.check, f.chunk_id) for f in r.failures] == [("chunk_not_in_context", "DB1_P001_C01"),
+                                                          ("chunk_not_in_context", "MADE_UP")]
+
+
+def test_made_up_quote_fails_verification(retriever):
+    r = run(retriever, FakeLLM(reply(("x", [GOOD], "the parties agree to arbitration"))))
+    assert r.reason == "verification_failed" and r.failures[0].check == "quote_not_in_cited_chunk"
+    assert "not shown" in r.message
 
 
 def test_insufficient_evidence_abstains_without_calling_the_model(retriever):
@@ -97,10 +104,10 @@ def test_model_error_abstains(retriever):
 
 
 def test_spans_no_text(retriever):
-    run(retriever, FakeLLM(reply(("x", [GOOD], "notice"))))
+    run(retriever, FakeLLM(reply(("x", [GOOD], "with thirty days notice"))))
     with get_sessionmaker()() as s:
         spans = {sp.step: sp for sp in s.scalars(select(Span))}
-    assert {"ask", "evidence.check", "context.build", "llm.local"} <= spans.keys()
+    assert {"ask", "evidence.check", "context.build", "llm.local", "verify"} <= spans.keys()
     assert spans["llm.local"].parent_id == spans["ask"].span_id
     assert spans["llm.local"].attributes["prompt_tokens"] == 100
     assert spans["ask"].attributes["status"] == "answered"
@@ -128,3 +135,10 @@ def test_schema_is_bounded_against_repetition_loops():
     claim = ANSWER_SCHEMA["$defs"]["Claim"]["properties"]
     assert claim["chunk_ids"]["maxItems"] == 3 and claim["quote"]["maxLength"] == 200
     assert ANSWER_SCHEMA["properties"]["claims"]["maxItems"] == 3
+
+
+def test_model_loop_is_invalid_output_not_server_error(retriever):
+    class Loops(FakeLLM):
+        def complete(self, messages, **kw):
+            raise DegenerateOutput("prediction aborted, token repeat limit reached")
+    assert run(retriever, Loops()).reason == "invalid_output"

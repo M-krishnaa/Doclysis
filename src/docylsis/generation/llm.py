@@ -19,6 +19,11 @@ class LLMError(Exception):
     """The model server failed or returned something unusable."""
 
 
+class DegenerateOutput(LLMError):
+    """The server aborted generation because the model looped (Ollama: "token repeat limit
+    reached"). The model is at fault, not the server, so callers treat it as invalid output."""
+
+
 @dataclass(frozen=True)
 class LLMResult:
     text: str
@@ -43,7 +48,10 @@ class OllamaClient:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 data = json.load(resp)
         except urllib.error.HTTPError as e:
-            raise LLMError(f"ollama {e.code}: {e.read()[:200]!r}") from e
+            detail = e.read()[:300].decode("utf-8", "replace")
+            if "repeat limit" in detail:
+                raise DegenerateOutput(detail) from e
+            raise LLMError(f"ollama {e.code}: {detail}") from e
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
             raise LLMError(f"ollama unreachable at {self.url}: {e}") from e
         if "message" not in data:

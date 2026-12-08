@@ -6,11 +6,11 @@
 The model returns claims, the chunk IDs that support each claim, and a short quote.
 It never writes page numbers or file names: those come from the chunk records, so
 a citation cannot point at a page that does not exist. Checking that quotes really
-occur in the cited chunks is the verifier's job (Step 7); here, chunk IDs that were
-not in the context are only reported, never turned into citations.
+occur in the cited chunks is the verifier's job (verification/verifier.py); chunk IDs
+that were not in the context never become citations, and they fail verification.
 
 Abstention happens before the model (evidence check) or by the model ("insufficient").
-Invalid model output is an abstention too, never a guess.
+Invalid model output and unverifiable answers are abstentions too, never a guess.
 """
 
 from dataclasses import dataclass, field
@@ -20,10 +20,11 @@ from pydantic import BaseModel, Field, ValidationError
 
 from docylsis.config import Settings, get_settings
 from docylsis.generation.context import ContextPack, ModelBudget, build_context, estimate_tokens
-from docylsis.generation.llm import LLMError
+from docylsis.generation.llm import DegenerateOutput, LLMError
 from docylsis.retrieval.search import Retriever
 from docylsis.routing.evidence import EvidenceDecision, check_evidence, config_key
 from docylsis.tracing import span
+from docylsis.verification.verifier import Failure, verify
 
 SYSTEM = """You answer questions about the user's documents using only the sources given.
 Rules:
@@ -64,13 +65,14 @@ class AnsweredClaim:
     text: str
     quote: str
     citations: tuple[Citation, ...]
-    unknown_chunk_ids: tuple[str, ...]   # cited but not in the context (Step 7 rejects these)
+    unknown_chunk_ids: tuple[str, ...]   # cited but not in the context (the verifier rejects these)
 
 
 @dataclass
 class AskResult:
     status: str                    # "answered" | "abstained"
-    reason: str                    # abstain code: insufficient_evidence, model_declined, invalid_output, model_error
+    reason: str                    # abstain code: insufficient_evidence, model_declined, invalid_output,
+                                   # verification_failed, model_error
     message: str                   # human-readable
     evidence: EvidenceDecision
     claims: list[AnsweredClaim] = field(default_factory=list)
@@ -79,6 +81,7 @@ class AskResult:
     prompt_tokens: int | None = None             # counted by the model server
     prompt_tokens_estimated: int | None = None   # our estimate (context builder)
     completion_tokens: int | None = None
+    failures: list[Failure] = field(default_factory=list)   # verifier findings when verification failed
 
 
 def user_message(question: str, context_text: str) -> str:
@@ -124,14 +127,16 @@ def ask(question: str, *, workspace_id: str, owner: str, retriever: Retriever, l
                                    max_tokens=budget.answer_tokens)
             except LLMError as e:
                 llm_attrs["error"] = type(e).__name__
-                out = None
-            if out is not None:
+                out = e if isinstance(e, DegenerateOutput) else None
+            if out is not None and not isinstance(out, LLMError):
                 result.prompt_tokens, result.completion_tokens = out.prompt_tokens, out.completion_tokens
                 llm_attrs.update(prompt_tokens=out.prompt_tokens, completion_tokens=out.completion_tokens,
                                  truncated=out.truncated)
 
         if out is None:
             result.reason, result.message = "model_error", "The local model could not be reached; no answer was produced."
+        elif isinstance(out, DegenerateOutput):
+            result.reason, result.message = "invalid_output", "The model's answer was not valid structured output."
         else:
             try:
                 answer = ModelAnswer.model_validate_json(out.text)
@@ -142,8 +147,15 @@ def ask(question: str, *, workspace_id: str, owner: str, retriever: Retriever, l
             elif answer.insufficient or not answer.claims:
                 result.reason, result.message = "model_declined", "The sources do not answer this question."
             else:
-                result.status, result.reason, result.message = "answered", "", ""
-                result.claims = to_claims(answer, pack)
+                claims = to_claims(answer, pack)
+                check = verify(claims, pack, workspace_id=workspace_id, owner=owner)
+                if check.passed:
+                    result.status, result.reason, result.message = "answered", "", ""
+                    result.claims = claims
+                else:
+                    result.reason, result.failures = "verification_failed", list(check.failures)
+                    result.message = ("The answer could not be verified against your documents ("
+                                      + ", ".join(sorted({f.check for f in check.failures})) + "), so it is not shown.")
         attrs.update(status=result.status, reason=result.reason, claims=len(result.claims),
                      context_chunks=len(pack.chunks))
     return result

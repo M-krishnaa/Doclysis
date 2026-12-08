@@ -4,14 +4,15 @@
     uv run python scripts/ask.py --gold q001 q004 q017     # gold questions, gold answer shown
     uv run python scripts/ask.py --gold-split dev           # every dev question + a summary
 
-Prints the answer, its citations (file, page, section from the chunk records), whether
-each quote occurs in its cited chunk (a preview of the Step 7 verifier), latency, and
+Prints the answer, its citations (file, page, section from the chunk records), verifier
+failures (check and detail), latency, and
 the estimated vs. server-counted prompt tokens.
 """
 
 import argparse
 import json
 import statistics
+from collections import Counter
 import sys
 import time
 from pathlib import Path
@@ -20,15 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from docylsis.config import get_settings  # noqa: E402
 from docylsis.generation.ask import ask, default_ask_deps  # noqa: E402
-from qdrant_client import models  # noqa: E402
 from eval.corpus import STATE  # noqa: E402
-from eval.gold.validate_gold import load, normalize  # noqa: E402
-
-
-def chunk_text(store, chunk_id: str) -> str:
-    pts, _ = store.client.scroll(store.collection, limit=1, scroll_filter=models.Filter(
-        must=[models.FieldCondition(key="chunk_id", match=models.MatchValue(value=chunk_id))]))
-    return pts[0].payload["text"] if pts else ""
+from eval.gold.validate_gold import load  # noqa: E402
 
 
 def main() -> int:
@@ -63,15 +57,12 @@ def main() -> int:
               f"answer tokens {r.completion_tokens}")
         if r.message:
             print(f"    {r.message}")
-        quotes_ok = []
         for c in r.claims:
-            ok = any(normalize(c.quote) in normalize(chunk_text(deps.retriever.store, x.chunk_id))
-                     for x in c.citations)
-            quotes_ok.append(ok)
-            cites = "; ".join(f"{x.filename[:40]} p{x.page} [{x.section[:30]}]" for x in c.citations) or "NONE"
-            print(f"  - {c.text}\n      quote {'found' if ok else 'NOT FOUND'}: \"{c.quote}\"\n      cites: {cites}"
-                  + (f"\n      ids not in context: {c.unknown_chunk_ids}" if c.unknown_chunk_ids else ""))
-        rows.append({"item": item, "r": r, "ms": ms, "quotes_ok": quotes_ok})
+            cites = "; ".join(f"{x.filename[:40]} p{x.page} [{x.section[:30]}]" for x in c.citations)
+            print(f"  - {c.text}\n      quote: \"{c.quote}\"\n      cites: {cites}")
+        for f in r.failures:
+            print(f"  ! claim {f.claim}: {f.check} ({f.detail})")
+        rows.append({"item": item, "r": r, "ms": ms})
 
     if len(rows) > 1:
         print("\n--- summary")
@@ -85,9 +76,10 @@ def main() -> int:
                   f"max {max(x['ms'] for x in called):.0f} ms over {len(called)} model calls")
             print(f"counted / estimated prompt tokens: mean {statistics.fmean(ratios):.2f}, max {max(ratios):.2f} "
                   "(must stay <= 1.0 for the budget to be safe)")
-        q = [ok for x in answered for ok in x["quotes_ok"]]
-        if q:
-            print(f"quotes found in their cited chunk: {sum(q)}/{len(q)}")
+        verified = [x for x in rows if x["r"].reason in ("", "verification_failed")]
+        if verified:
+            checks = Counter(f.check for x in verified for f in x["r"].failures)
+            print(f"verifier: {len(answered)}/{len(verified)} answers passed; failed checks: {dict(checks) or '-'}")
         gold = [x for x in rows if x["item"]]
         if gold:
             un = [x for x in gold if not x["item"].answerable]
