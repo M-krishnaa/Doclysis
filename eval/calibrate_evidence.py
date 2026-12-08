@@ -83,6 +83,9 @@ def sweep(rows: list[dict], signal: str) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--split", choices=["dev", "test"], default="dev")
+    ap.add_argument("--signal", choices=sorted(SIGNALS), default=None,
+                    help="dev only: use this signal instead of the best balanced accuracy (record why "
+                         "in decision note 019)")
     args = ap.parse_args()
 
     settings = get_settings()
@@ -105,7 +108,7 @@ def main() -> int:
 
     if args.split == "dev":
         results = {s: sweep(rows, s) for s in SIGNALS}
-        chosen = max(SIGNALS, key=lambda s: (results[s]["balanced_accuracy"], s == "top1"))
+        chosen = args.signal or max(SIGNALS, key=lambda s: (results[s]["balanced_accuracy"], s == "top1"))
     else:
         if settings.evidence_calibrated_for != key:
             raise SystemExit(f"threshold not calibrated for {key}; run the dev calibration first")
