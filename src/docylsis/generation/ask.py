@@ -15,6 +15,8 @@ Abstention happens before the model (evidence check) or by the model ("insuffici
 Invalid model output and unverifiable answers are abstentions too, never a guess.
 """
 
+import dataclasses
+from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -27,6 +29,7 @@ from docylsis.retrieval.search import Retriever
 from docylsis.routing.evidence import EvidenceDecision, check_evidence, config_key
 from docylsis.routing.privacy import decide_privacy, ensure_remote_allowed, rebuild_for_remote
 from docylsis.routing.router import route
+from docylsis.security.sanitize import sanitize
 from docylsis.security.scan import scan_question
 from docylsis.tracing import span
 from docylsis.verification.verifier import Failure, verify
@@ -256,6 +259,8 @@ def ask(question: str, *, workspace_id: str, owner: str, retriever: Retriever, l
                             result.escalation_note = f"local {first.reason}; escalated once to {remote_llm.model}"
                             result.attempts.append(attempt(remote_llm, "remote", pack, question, **kw))
 
+        if settings.output_sanitize:
+            sanitize_attempts(result.attempts, settings.approved_urls)
         last = result.attempts[-1]
         result.status, result.reason, result.message = last.status, last.reason, last.message
         result.claims, result.failures = last.claims, last.failures
@@ -266,6 +271,28 @@ def ask(question: str, *, workspace_id: str, owner: str, retriever: Retriever, l
         attrs.update(status=result.status, reason=result.reason, claims=len(result.claims), route=result.route,
                      escalated=result.escalated, attempts=len(result.attempts), cost_usd=result.cost_usd)
     return result
+
+
+def sanitize_attempts(attempts: list[Attempt], approved) -> None:
+    """Spec 7.9 C, after verification: clean every model-written string the API returns
+    (claims, quotes, verifier details, for every attempt), in place."""
+    with span("sanitize", mode="ask") as attrs:
+        removed = Counter()
+        for a in attempts:
+            claims = []
+            for c in a.claims:
+                text, r1 = sanitize(c.text, approved)
+                quote, r2 = sanitize(c.quote, approved)
+                removed += r1 + r2
+                claims.append(dataclasses.replace(c, text=text, quote=quote))
+            a.claims = claims
+            failures = []
+            for f in a.failures:
+                detail, r = sanitize(f.detail, approved)
+                removed += r
+                failures.append(dataclasses.replace(f, detail=detail))
+            a.failures = failures
+        attrs.update(removed=dict(removed), total=sum(removed.values()))
 
 
 @dataclass(frozen=True)

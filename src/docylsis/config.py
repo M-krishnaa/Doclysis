@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     scan_threshold: float = 0.5
     query_scan: bool = True
 
+    # Output sanitization (Step 12, spec 7.9 C). Off only for the injection experiment's
+    # baseline arm. Approved URLs match by prefix; none by default.
+    output_sanitize: bool = True
+    approved_urls: list[str] = []
+
     # Evidence check (Step 4). Set by `uv run python -m eval.calibrate_evidence` on the
     # dev split (run evidence-20261207-172215-c303, note 019); valid only for
     # evidence_calibrated_for (reranker@depth).

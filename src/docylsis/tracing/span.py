@@ -6,6 +6,8 @@ Usage:
         attrs["top_score"] = 0.83   # attributes can be added while the step runs
 
 - request_id comes from the logging ContextVar, so all spans of one request share it.
+  A root span opened outside an HTTP request (scripts, evals) starts its own
+  request_id ("job-..."), so every Ask or Analyze call is one group on the dashboard.
 - parent_id comes from a second ContextVar holding the currently open span, so
   nesting `with span(...)` blocks builds the tree automatically.
 - If the block raises, the span is stored with status="error" and the exception re-raised.
@@ -45,6 +47,9 @@ def span(step: str, **attrs) -> Iterator[dict]:
     span_id = str(uuid.uuid4())
     parent_id = current_span_id.get()
     token = current_span_id.set(span_id)
+    rid_token = None
+    if parent_id is None and request_id_var.get() == "-":
+        rid_token = request_id_var.set(f"job-{uuid.uuid4().hex[:16]}")
     start_ts = datetime.now(timezone.utc)
     t0 = time.perf_counter()
     status = "ok"
@@ -57,10 +62,13 @@ def span(step: str, **attrs) -> Iterator[dict]:
     finally:
         duration_ms = (time.perf_counter() - t0) * 1000
         current_span_id.reset(token)
+        request_id = request_id_var.get()
+        if rid_token is not None:
+            request_id_var.reset(rid_token)
         _write(
             Span(
                 span_id=span_id,
-                request_id=request_id_var.get(),
+                request_id=request_id,
                 parent_id=parent_id,
                 step=step,
                 start_ts=start_ts,

@@ -24,12 +24,15 @@ from qdrant_client import QdrantClient
 
 from docylsis.analysis.analyze import FIELDS, analyze
 from docylsis.config import get_settings
+from docylsis.db.models import EvalRun
+from docylsis.db.session import get_sessionmaker
 from docylsis.generation.llm import AnthropicClient, OllamaClient
 from docylsis.retrieval.embed import DIM
 from docylsis.retrieval.store import ChunkStore
 from docylsis.verification.verifier import normalize_quote
 from docylsis.workspace.service import safe_filename
 from eval import corpus
+from eval.run_retrieval import git_sha
 
 GOLD = Path(__file__).parent / "gold" / "analyze_gold.jsonl"
 
@@ -107,9 +110,17 @@ def main() -> int:
         "per_field": {f: dict(Counter(r["outcome"] for r in rows if r["field"] == f)) for f in FIELDS},
     }
     print("\n" + json.dumps(summary, indent=2))
-    out = corpus.RUNS_DIR / f"analyze-{time.strftime('%Y%m%d-%H%M%S')}-{random.Random().getrandbits(16):04x}.json"
-    out.write_text(json.dumps({"summary": summary, "model": s.local_model, "docs": docs, "rows": rows}, indent=2,
-                              ensure_ascii=False), encoding="utf-8")
+    run_id = f"analyze-{time.strftime('%Y%m%d-%H%M%S')}-{random.Random().getrandbits(16):04x}"
+    config = {"local_model": s.local_model, "remote_model": s.remote_model if remote else None,
+              "local_only": args.local_only, "gold_rows": len(rows), "analyze_large_batches": s.analyze_large_batches}
+    sha = git_sha()
+    with get_sessionmaker()() as session:
+        session.add(EvalRun(id=run_id, experiment="analyze", config=config, git_sha=sha,
+                            metrics={k: v for k, v in summary.items() if k != "per_field"}))
+        session.commit()
+    out = corpus.RUNS_DIR / f"{run_id}.json"
+    out.write_text(json.dumps({"id": run_id, "git_sha": sha, "config": config, "summary": summary, "docs": docs,
+                               "rows": rows}, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"saved {out}")
     return 0
 

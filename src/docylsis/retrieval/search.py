@@ -121,6 +121,7 @@ class Retriever:
                 scores = self.reranker.score(query, [embed_text(h.chunk) for h in candidates])
                 ranked = sorted(zip(candidates, scores), key=lambda pair: (-pair[1], pair[0].chunk.chunk_id))
                 rr["top_score"] = ranked[0][1] if ranked else None
+                rr["gap"] = ranked[0][1] - ranked[1][1] if len(ranked) > 1 else None   # top-1 margin
             hits = [Hit(h.chunk, s) for h, s in ranked[:k]]
             attrs["hits"] = len(hits)
         return hits

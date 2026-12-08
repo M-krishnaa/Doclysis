@@ -15,6 +15,7 @@ Claude structured outputs) and Pydantic validates the result again.
 """
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -27,6 +28,7 @@ from docylsis.generation.llm import DegenerateOutput, LLMError
 from docylsis.retrieval.search import Hit, read_document
 from docylsis.routing.privacy import PrivacyDecision, ensure_remote_allowed
 from docylsis.routing.router import route_analysis
+from docylsis.security.sanitize import sanitize
 from docylsis.tracing import span
 from docylsis.verification.verifier import verify
 
@@ -164,7 +166,8 @@ def _call(llm, pack: ContextPack, system: str, out_model, kind: str):
             attrs["error"] = type(e).__name__
             # a looping model is the model's fault; an unreachable server is not
             return None, ("invalid_output" if isinstance(e, DegenerateOutput) else "model_error"), 0.0
-        attrs.update(prompt_tokens=out.prompt_tokens, completion_tokens=out.completion_tokens, truncated=out.truncated)
+        attrs.update(prompt_tokens=out.prompt_tokens, completion_tokens=out.completion_tokens, truncated=out.truncated,
+                     stop_reason=out.stop_reason, cost_usd=out.cost_usd or 0.0)
     try:
         parsed = None if out.truncated else out_model.model_validate_json(out.text)
     except ValidationError:
@@ -243,6 +246,14 @@ def analyze(document_id: str, *, task: str, workspace_id: str, owner: str, store
                                               workspace_id=workspace_id, owner=owner))
 
         result.unverified = sum(not it.verified for it in items)
+        if settings.output_sanitize:   # spec 7.9 C, after verification
+            with span("sanitize", mode="analyze") as sattrs:
+                removed = Counter()
+                for it in items:
+                    it.text, r1 = sanitize(it.text, settings.approved_urls)
+                    it.quote, r2 = sanitize(it.quote, settings.approved_urls)
+                    removed += r1 + r2
+                sattrs.update(removed=dict(removed), total=sum(removed.values()))
         if task == "summary":
             result.points = [it for it in items if it.verified]
         else:
