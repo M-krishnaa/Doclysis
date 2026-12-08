@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from docylsis.config import get_settings
 from docylsis.db.models import Document
 from docylsis.db.session import get_sessionmaker
+from docylsis.analysis.analyze import FIELDS, analyze
 from docylsis.generation.ask import AskDeps, ask, get_ask_deps
 from docylsis.ingestion.pipeline import get_indexer, get_store
 from docylsis.retrieval.store import ChunkStore
@@ -149,4 +150,32 @@ def ask_question(workspace_id: str, body: AskRequest, session: SessionDep, user:
     result = ask(body.question, workspace_id=workspace_id, owner=user, retriever=deps.retriever, llm=deps.llm,
                  settings=get_settings(), local_only=body.local_only, remote_llm=deps.remote,
                  question_scanner=deps.scanner)
+    return dataclasses.asdict(result)
+
+
+class AnalyzeRequest(BaseModel):
+    task: str = Field(pattern="^(extract|summary)$")
+    fields: list[str] | None = None   # extract: a subset of the predefined schema; default all
+    local_only: bool = False
+
+
+@router.post("/{workspace_id}/documents/{document_id}/analyze")
+def analyze_document(workspace_id: str, document_id: str, body: AnalyzeRequest, session: SessionDep, user: UserDep,
+                     deps: AskDepsDep) -> dict:
+    """Analyze mode: summary or field extraction over one ready document."""
+    try:
+        service.get_owned_workspace(session, user, workspace_id)
+    except service.WorkspaceNotFound:
+        raise HTTPException(404, "workspace not found")
+    doc = session.get(Document, document_id)
+    if doc is None or doc.workspace_id != workspace_id:
+        raise HTTPException(404, "document not found")
+    if doc.status != "ready":
+        raise HTTPException(409, f"document is {doc.status}, not ready")
+    unknown = [f for f in body.fields or [] if f not in FIELDS]
+    if unknown:
+        raise HTTPException(422, f"unknown fields {unknown}; choose from {list(FIELDS)}")
+    result = analyze(document_id, task=body.task, workspace_id=workspace_id, owner=user,
+                     store=deps.retriever.store, llm=deps.llm, settings=get_settings(), fields=body.fields,
+                     local_only=body.local_only, remote_llm=deps.remote)
     return dataclasses.asdict(result)

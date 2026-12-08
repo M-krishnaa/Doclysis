@@ -76,3 +76,87 @@ def test_errors_become_llm_errors_without_the_key(error, needle):
     with pytest.raises(LLMError) as e:
         c.complete(MESSAGES, schema=ANSWER_SCHEMA, num_ctx=1, max_tokens=1)
     assert needle in str(e.value) and "test-key" not in str(e.value)
+
+
+# --- Ollama streaming client ----------------------------------------------------------
+
+import io
+import json as _json
+import urllib.error
+
+from docylsis.generation.llm import DegenerateOutput, LLMError, OllamaClient
+
+
+class _Stream(io.BytesIO):
+    def __init__(self, lines, on_line=None):
+        super().__init__(b"".join(_json.dumps(x).encode() + b"\n" for x in lines))
+        self.on_line = on_line
+
+    def __iter__(self):
+        for line in self.getvalue().splitlines(keepends=True):
+            if self.on_line:
+                self.on_line()
+            yield line
+
+
+def _ollama(monkeypatch, lines=None, raises=None, on_line=None):
+    sent = {}
+
+    def urlopen(req, timeout):
+        sent.update(body=_json.loads(req.data), timeout=timeout)
+        if raises:
+            raise raises
+        return _Stream(lines, on_line)
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    return sent
+
+
+def _call(client=None):
+    return (client or OllamaClient("qwen")).complete([{"role": "user", "content": "q"}], schema={"type": "object"},
+                                                     num_ctx=4096, max_tokens=768)
+
+
+def test_ollama_stream_is_joined(monkeypatch):
+    sent = _ollama(monkeypatch, [{"message": {"content": '{"a"'}}, {"message": {"content": ": 1}"}},
+                                 {"message": {"content": ""}, "done": True, "done_reason": "stop",
+                                  "prompt_eval_count": 10, "eval_count": 4}])
+    r = _call()
+    assert (r.text, r.prompt_tokens, r.completion_tokens, r.truncated) == ('{"a": 1}', 10, 4, False)
+    assert sent["body"]["stream"] is True and sent["body"]["options"]["num_predict"] == 768
+
+
+def test_ollama_length_stop_is_truncated(monkeypatch):
+    _ollama(monkeypatch, [{"message": {"content": "{"}, "done": True, "done_reason": "length"}])
+    assert _call().truncated
+
+
+def test_ollama_deadline_stops_a_runaway_generation(monkeypatch):
+    clock = iter(range(0, 10_000, 50))
+    monkeypatch.setattr("docylsis.generation.llm.time.monotonic", lambda: next(clock))
+    _ollama(monkeypatch, [{"message": {"content": " "}}] * 100)
+    with pytest.raises(DegenerateOutput):
+        _call(OllamaClient("qwen", deadline=120))
+
+
+@pytest.mark.parametrize("raises,kind", [
+    (TimeoutError("timed out"), DegenerateOutput),
+    (urllib.error.URLError("refused"), LLMError),
+])
+def test_ollama_transport_errors(monkeypatch, raises, kind):
+    _ollama(monkeypatch, raises=raises)
+    with pytest.raises(kind) as e:
+        _call()
+    assert type(e.value) is kind
+
+
+def test_ollama_errors_in_stream(monkeypatch):
+    _ollama(monkeypatch, [{"message": {"content": "x"}}, {"error": "token repeat limit reached"}])
+    with pytest.raises(DegenerateOutput):
+        _call()
+    _ollama(monkeypatch, [{"error": "model not found"}])
+    with pytest.raises(LLMError) as e:
+        _call()
+    assert type(e.value) is LLMError
+    _ollama(monkeypatch, [{"message": {"content": "x"}}])            # stream cut off
+    with pytest.raises(LLMError):
+        _call()

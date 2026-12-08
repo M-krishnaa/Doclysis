@@ -12,6 +12,7 @@ Tests use FakeLLM (tests/conftest.py) with the same interface; CI never calls a 
 """
 
 import json
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -38,31 +39,56 @@ class LLMResult:
 
 
 class OllamaClient:
-    def __init__(self, model: str, url: str = "http://127.0.0.1:11434", timeout: float = 300.0):
+    """Local model through Ollama's /api/chat, streamed so one call has a wall-clock
+    deadline. A non-streamed reply sends nothing until generation ends, and a stalled
+    grammar-constrained decode once held a call for 37 minutes (Step 11). Closing the
+    connection makes Ollama stop generating."""
+
+    def __init__(self, model: str, url: str = "http://127.0.0.1:11434", deadline: float = 120.0):
         self.model = model
         self.url = url.rstrip("/")
-        self.timeout = timeout
+        self.deadline = deadline
 
     def complete(self, messages: list[dict], *, schema: dict, num_ctx: int, max_tokens: int) -> LLMResult:
-        body = {"model": self.model, "messages": messages, "stream": False, "format": schema,
+        body = {"model": self.model, "messages": messages, "stream": True, "format": schema,
                 "options": {"num_ctx": num_ctx, "num_predict": max_tokens, "temperature": 0, "seed": 0}}
         req = urllib.request.Request(f"{self.url}/api/chat", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
+        stop_at = time.monotonic() + self.deadline
+        parts, last = [], None
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.load(resp)
+            # the socket timeout bounds the wait for each line; stop_at bounds the whole call
+            with urllib.request.urlopen(req, timeout=self.deadline) as resp:
+                for line in resp:
+                    if not line.strip():
+                        continue
+                    data = json.loads(line)
+                    if "error" in data:
+                        raise _ollama_error(data["error"])
+                    parts.append(data.get("message", {}).get("content", ""))
+                    if data.get("done"):
+                        last = data
+                        break
+                    if time.monotonic() > stop_at:
+                        raise DegenerateOutput(f"no complete reply within {self.deadline:.0f} s")
         except urllib.error.HTTPError as e:
-            detail = e.read()[:300].decode("utf-8", "replace")
-            if "repeat limit" in detail:
-                raise DegenerateOutput(detail) from e
-            raise LLMError(f"ollama {e.code}: {detail}") from e
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            raise _ollama_error(e.read()[:300].decode("utf-8", "replace"), e.code) from e
+        except TimeoutError as e:
+            raise DegenerateOutput(f"no output for {self.deadline:.0f} s") from e
+        except (urllib.error.URLError, json.JSONDecodeError) as e:
             raise LLMError(f"ollama unreachable at {self.url}: {e}") from e
-        if "message" not in data:
-            raise LLMError(f"unexpected ollama reply: {str(data)[:200]}")
-        return LLMResult(text=data["message"].get("content", ""), model=self.model,
-                         prompt_tokens=data.get("prompt_eval_count"), completion_tokens=data.get("eval_count"),
-                         truncated=data.get("done_reason") == "length")
+        if last is None:
+            raise LLMError("ollama stream ended without a final message")
+        return LLMResult(text="".join(parts), model=self.model,
+                         prompt_tokens=last.get("prompt_eval_count"), completion_tokens=last.get("eval_count"),
+                         truncated=last.get("done_reason") == "length")
+
+
+def _ollama_error(detail: str, code: int | None = None) -> LLMError:
+    """A looping model is the model's fault (escalation may help); anything else is not."""
+    if "repeat limit" in detail:
+        return DegenerateOutput(detail)
+    return LLMError(f"ollama {code or 'error'}: {detail}")
 
 
 def api_schema(schema: dict) -> dict:

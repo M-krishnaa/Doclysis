@@ -68,3 +68,22 @@ def route(question: str, hits: list[Hit], pack: ContextPack, privacy: PrivacyDec
             d = RouteDecision("local", "straightforward question about one document", "default", features)
         attrs.update(route=d.route, rule=d.rule, reason=d.reason)
     return d
+
+
+def route_analysis(privacy: PrivacyDecision, *, local_batches: int, remote_available: bool,
+                   large_batches: int) -> RouteDecision:
+    """Analyze mode (spec 7.4, 7.10): a sensitive document or a local-only request stays
+    local; a large job (more local sections than `large_batches`) goes remote if allowed."""
+    features = {"local_batches": local_batches, "large_batches": large_batches, "remote_available": remote_available}
+    with span("route", mode="analyze", **features) as attrs:
+        if privacy.local_only:
+            d = RouteDecision("local", "kept local for privacy: " + ", ".join(privacy.reasons), "privacy", features)
+        elif not remote_available:
+            d = RouteDecision("local", "no remote model is configured", "no_remote", features)
+        elif local_batches > large_batches:
+            d = RouteDecision("remote", f"large job: {local_batches} sections at the local context size",
+                              "large_extraction", features)
+        else:
+            d = RouteDecision("local", f"small job: {local_batches} sections", "default", features)
+        attrs.update(route=d.route, rule=d.rule, reason=d.reason)
+    return d

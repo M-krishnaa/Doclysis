@@ -16,6 +16,7 @@ hybrid_rerank = hybrid top `rerank_depth`, rescored by the cross-encoder: the As
 mode default (spec section 7.3). Reranking only reorders chunks the filter allowed.
 """
 
+import re
 from dataclasses import dataclass
 
 from qdrant_client import models
@@ -155,4 +156,60 @@ def _dedupe(hits: list[Hit]) -> list[Hit]:
         if h.chunk.chunk_id not in seen:
             seen.add(h.chunk.chunk_id)
             out.append(h)
+    return out
+
+
+_ORDER = re.compile(r"_P(\d+)_C(\d+)$")
+
+
+def reading_order(chunk_id: str) -> tuple[int, int]:
+    m = _ORDER.search(chunk_id)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def read_document(store: ChunkStore, document_id: str, *, workspace_id: str, owner: str
+                  ) -> tuple[list[ChunkPayload], list[dict]]:
+    """Analyze mode's chunk read (spec 7.10): every usable chunk of one document, in
+    reading order, through the same access filter as search. Also returns the chunks
+    that were skipped (flagged, failed or not yet scanned) as metadata only: their
+    text is never read."""
+    with span("analyze.read", document_id=document_id) as attrs:
+        if not store.client.collection_exists(store.collection):   # nothing indexed yet
+            attrs.update(chunks=0, skipped=0)
+            return [], []
+        f = access_filter(workspace_id, owner)
+        f.must.append(_match("document_id", document_id))
+        usable, offset = [], None
+        while True:
+            points, offset = store.client.scroll(store.collection, scroll_filter=f, limit=256, offset=offset)
+            usable += [_check(p.payload, workspace_id, owner) for p in points]
+            if offset is None:
+                break
+        # Same workspace and owner, any scan state; payload without text.
+        meta_filter = models.Filter(must=[_match("workspace_id", workspace_id), _match("owner", owner),
+                                          _match("document_id", document_id)])
+        meta, offset = [], None
+        while True:
+            points, offset = store.client.scroll(store.collection, scroll_filter=meta_filter, limit=256, offset=offset,
+                                                 with_payload=["chunk_id", "page", "section", "scan_status",
+                                                               "injection_detected"])
+            meta += [p.payload for p in points]
+            if offset is None:
+                break
+        ok = {c.chunk_id for c in usable}
+        skipped = sorted(({"chunk_id": m["chunk_id"], "page": m["page"], "section": m["section"],
+                           "why": "flagged" if m["scan_status"] == "completed" else m["scan_status"]}
+                          for m in meta if m["chunk_id"] not in ok), key=lambda m: reading_order(m["chunk_id"]))
+        usable = sorted(_dedupe_chunks(usable), key=lambda c: reading_order(c.chunk_id))
+        attrs.update(chunks=len(usable), skipped=len(skipped))
+    return usable, skipped
+
+
+def _dedupe_chunks(chunks: list[ChunkPayload]) -> list[ChunkPayload]:
+    """During a replacement both versions can exist briefly; keep one per chunk_id."""
+    seen, out = set(), []
+    for c in chunks:
+        if c.chunk_id not in seen:
+            seen.add(c.chunk_id)
+            out.append(c)
     return out

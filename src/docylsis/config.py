@@ -76,6 +76,8 @@ class Settings(BaseSettings):
     # Router (Step 9): a document counts as "involved" when one of its context chunks
     # has at least this reranker score. Tuned on dev (note 024).
     router_doc_score: float = 3.0
+    # Analyze (Step 11): a job needing more local sections than this goes remote if allowed.
+    analyze_large_batches: int = 4
     local_num_ctx: int = 4096
     local_answer_tokens: int = 768
     remote_context_tokens: int = 32000
