@@ -2,13 +2,15 @@
 
 Final scope for a from-scratch build. This file is the single source of truth: if anything elsewhere disagrees, this wins. The system diagram is in `Docylsis_Architecture_v1.1.png`.
 
+**Change after v1.1 (2026-12-08):** the remote model is called through the official Anthropic SDK instead of LiteLLM (decision note 024). Everything else is unchanged.
+
 **Changes in v1.1:** (1) Ask and Analyze are separate paths that share the router, context builder, verifier and sanitizer; Analyze reads stored chunks through the same fail-closed filter. (2) Prompt Guard handles injection only; query sensitivity is a manual toggle plus a simple pattern check; any sensitive chunk keeps the whole request local. (3) Re-uploading a document replaces the old version (no multi-version storage). (4) Authorization and sensitive-document rules stay on in every experiment.
 
 ---
 
 ## 1. What Docylsis is
 
-Users upload documents into a private workspace, mark each one as sensitive or non-sensitive, ask questions, and get answers with citations. Retrieval finds and reranks evidence. An evidence check abstains when the documents do not support an answer. A rules-based router then sends the question to a small local model (Ollama) or a stronger remote model (Claude through LiteLLM), and never sends sensitive content remotely. A deterministic verifier checks every answer. At most one escalation from local to remote is allowed. Custom tracing records every step, retry and escalation in SQLite.
+Users upload documents into a private workspace, mark each one as sensitive or non-sensitive, ask questions, and get answers with citations. Retrieval finds and reranks evidence. An evidence check abstains when the documents do not support an answer. A rules-based router then sends the question to a small local model (Ollama) or a stronger remote model (Claude through the official Anthropic SDK), and never sends sensitive content remotely. A deterministic verifier checks every answer. At most one escalation from local to remote is allowed. Custom tracing records every step, retry and escalation in SQLite.
 
 Three measured experiments (retrieval, routing, security) are the headline results.
 
@@ -28,7 +30,7 @@ Version 1 is text-only and single-turn. Modes: **Ask** (questions with citations
 |---|---|
 | Project name | Docylsis (repo `docylsis`; change later if you wish) |
 | Evaluation corpus | CUAD legal contracts (check the current license; download with a script; never commit the data) |
-| Remote model | Claude via the Anthropic API through LiteLLM. Confirm the exact LiteLLM model string in its current docs when wiring it up. Create the API key with a monthly spending cap |
+| Remote model | Claude Haiku 5.5 (`claude-haiku-5-5`) via the Anthropic API through the official `anthropic` Python SDK, behind the same client interface as the local model. Create the API key with a monthly spending cap |
 | Local model | One 3B to 4B model at Q4 through Ollama to start; compare 2 to 3 in a bake-off later |
 | Users | No real login. A user selector in the UI sets `owner`, so isolation can be tested |
 | Sensitivity | Manual choice at upload: Non-sensitive, or Sensitive (local processing only) |
@@ -269,7 +271,7 @@ Authorization (workspace and owner/ACL checks) and sensitive-document restrictio
 | Embeddings | BGE-small or E5-small | Larger embedders |
 | Reranker | MiniLM cross-encoder | Larger rerankers; none |
 | Local model | Ollama, ~3B to 4B at Q4 | llama.cpp directly |
-| Model gateway | LiteLLM | Direct SDKs |
+| Model gateway | Official Anthropic SDK behind our own client interface (changed from LiteLLM, decision note 024) | LiteLLM |
 | Injection detector | Prompt Guard 2 | Rules only |
 
 Versions, licenses (Prompt Guard is gated) and library features change quickly; check current docs as you install each one.
@@ -288,7 +290,7 @@ docylsis/
     workspace/             # upload, ownership, sensitivity, delete
     ingestion/             # validate, parse, chunk, scan, embed, index
     retrieval/             # dense, sparse, rrf, rerank, filters
-    generation/            # prompts, LiteLLM client, context builder, citations, verifier
+    generation/            # prompts, model clients (Ollama, Anthropic SDK), context builder, citations
     analysis/              # Analyze mode
     routing/               # evidence check, complexity rules, privacy rules, escalation
     security/              # Prompt Guard wrapper, scan status, sanitizer, canary check
@@ -315,7 +317,7 @@ docylsis/
 | 6 | Ollama basic RAG | Local answers with structured citations |
 | 7 | Deterministic source and citation verifier | Validated citations and abstention |
 | 8 | Sensitivity: per-document flag, local-only query toggle, pattern check, privacy routing | Any sensitive chunk in context keeps the whole request local, including on escalation rebuild; tested |
-| 9 | LiteLLM and the rules-based router with one-time escalation | Each decision has a reason; escalation rebuilds context |
+| 9 | Remote model client (Anthropic SDK) and the rules-based router with one-time escalation | Each decision has a reason; escalation rebuilds context |
 | 10 | Real Prompt Guard replaces the stub; fail-closed filtering verified | Unscanned and flagged chunks are unavailable to retrieval |
 | 11 | Analyze mode | Summary and schema extraction with quotes and pages through the fail-closed chunk filter; skipped sections reported; evaluated on a small gold set |
 | 12 | Complete tracing and the dashboard | Latency, cost, escalation and verifier-failure views |
@@ -336,14 +338,14 @@ Notes: finish the gold set before step 4. Until step 10, use only your own trust
   2. A small Ollama model runs; note tokens per second.
   3. A Qdrant container starts.
   4. BGE-small embeds a sentence on CPU.
-  5. One Claude API call returns through LiteLLM.
+  5. One Claude API call returns through the Anthropic SDK.
 
 Hardware: i5-13420H, RTX 3050 4 GB VRAM, 16 GB RAM, Windows. Do not expect 7B+ models to run comfortably; use external APIs for complex reasoning.
 
 ## 13. Resume framing (fill in only measured numbers)
 
 - Built an upload-on-demand RAG system (Docling, Qdrant, dense + BM25 with RRF, cross-encoder reranking); hybrid + rerank improved nDCG@10 from [x] to [y] over dense-only on a [N]-question gold set.
-- Designed a rules-based router (Ollama + LiteLLM) with an evidence-sufficiency gate and verifier-driven single escalation; handled [X]% of queries locally, cutting API cost by [Y]% at [Z]% of remote-only answer quality, P95 latency [L] s.
+- Designed a rules-based router (Ollama + Claude) with an evidence-sufficiency gate and verifier-driven single escalation; handled [X]% of queries locally, cutting API cost by [Y]% at [Z]% of remote-only answer quality, P95 latency [L] s.
 - Implemented privacy-aware routing: sensitive documents are processed locally only, enforced by tests.
 - Built fail-closed injection defenses (ingestion-time Prompt Guard scan, flagged and unscanned chunks excluded, delimiting, citation verification, sanitization); attack success fell from [a] of [N] to [b] of [N] on a labeled attack set, with residual failures documented.
 - Built custom span-based tracing in SQLite that records retries and escalations and drives the cost and latency analysis.
