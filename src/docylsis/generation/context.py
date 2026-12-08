@@ -77,7 +77,9 @@ def _attr(value: str) -> str:
     return value.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def format_source(chunk: ChunkPayload) -> str:
+def format_source(chunk: ChunkPayload, delimit: bool = True) -> str:
+    if not delimit:   # security experiment baseline only: raw text, no tags, no neutralizing
+        return f"[{chunk.chunk_id}]\n{chunk.text}"
     body = _DELIMITER.sub(lambda m: f"<{m.group(1)}source_", chunk.text)  # "</source" -> "</source_"
     return (f'<source id="{_attr(chunk.chunk_id)}" file="{_attr(chunk.filename)}" '
             f'page="{chunk.page}" section="{_attr(chunk.section)}">\n{body}\n</source>')
@@ -87,7 +89,8 @@ def _norm(text: str) -> str:
     return " ".join(text.split()).lower()
 
 
-def build_context(hits: list[Hit], *, budget: ModelBudget, fixed_text: str, max_chunks: int = 5) -> ContextPack:
+def build_context(hits: list[Hit], *, budget: ModelBudget, fixed_text: str, max_chunks: int = 5,
+                  delimit: bool = True) -> ContextPack:
     """hits best first; fixed_text = everything in the prompt except the sources."""
     fixed = estimate_tokens(fixed_text)
     available = budget.context_window - budget.answer_tokens - fixed
@@ -107,7 +110,7 @@ def build_context(hits: list[Hit], *, budget: ModelBudget, fixed_text: str, max_
             if len(kept) >= max_chunks:
                 dropped.append(Dropped(c.chunk_id, "max_chunks"))
                 continue
-            block = format_source(c)
+            block = format_source(c, delimit)
             cost = estimate_tokens(block) + 1  # +1 for the separating newline
             if used + cost > available:
                 dropped.append(Dropped(c.chunk_id, "over_budget"))

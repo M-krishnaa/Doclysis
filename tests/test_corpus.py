@@ -65,3 +65,22 @@ def test_load_resumes_and_reconciles(pdf_dir, store, tmp_path):
     assert names == ["D1.PDF", "G1.PDF"]
     assert store.count_document(first.documents["D2.PDF"]) == 0
     assert store.count("workspace_id", first.workspace_id) == 2
+
+
+def test_changed_file_is_replaced_not_reindexed(pdf_dir, store, tmp_path):
+    """A file whose bytes changed must be indexed as a new version (was: old file re-indexed)."""
+    text = {"v": "The term is five years."}
+    deps = IndexDeps(parse=lambda _p: [Block(1, "text", text["v"])], embedder=FakeEmbedder(), store=store)
+    state = tmp_path / "corpus.json"
+    paths = corpus.choose(gold("G1.PDF"), [], pdf_dir)
+    first = corpus.load(paths, deps, state_path=state)
+    doc_id = first.documents["G1.PDF"]
+
+    paths[0].write_bytes(PDF + b"changed")
+    text["v"] = "The term is ten years."
+    corpus.load(paths, deps, state_path=state)
+    with get_sessionmaker()() as s:
+        doc = s.get(Document, doc_id)
+        assert (doc.version, doc.status) == (2, "ready")
+    pts, _ = store.client.scroll(store.collection, limit=10)
+    assert [p.payload["text"] for p in pts] == ["The term is ten years."]

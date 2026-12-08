@@ -43,29 +43,32 @@ def _match(key: str, value) -> models.FieldCondition:
     return models.FieldCondition(key=key, match=models.MatchValue(value=value))
 
 
-def access_filter(workspace_id: str, owner: str) -> models.Filter:
-    """The one filter every search and every Analyze chunk read uses."""
+def access_filter(workspace_id: str, owner: str, *, injection_filter: bool = True) -> models.Filter:
+    """The one filter every search and every Analyze chunk read uses.
+
+    injection_filter=False drops only the scan conditions, for the security
+    experiment's baseline arm (spec 7.9 B, 8). Workspace and owner always apply."""
     if not workspace_id or not owner:
         raise ValueError("workspace_id and owner are required")
-    return models.Filter(must=[
-        _match("workspace_id", workspace_id),
-        _match("owner", owner),
-        _match("scan_status", "completed"),
-        _match("injection_detected", False),
-    ])
+    must = [_match("workspace_id", workspace_id), _match("owner", owner)]
+    if injection_filter:
+        must += [_match("scan_status", "completed"), _match("injection_detected", False)]
+    return models.Filter(must=must)
 
 
-def _check(payload: dict, workspace_id: str, owner: str) -> ChunkPayload:
+def _check(payload: dict, workspace_id: str, owner: str, injection_filter: bool = True) -> ChunkPayload:
     chunk = ChunkPayload(**payload)
-    if (chunk.workspace_id != workspace_id or chunk.owner != owner
-            or chunk.scan_status != "completed" or chunk.injection_detected):
+    if chunk.workspace_id != workspace_id or chunk.owner != owner:
         raise AccessViolation(f"filter let through chunk {chunk.chunk_id}")
+    if injection_filter and (chunk.scan_status != "completed" or chunk.injection_detected):
+        raise AccessViolation(f"filter let through unscanned or flagged chunk {chunk.chunk_id}")
     return chunk
 
 
 class Retriever:
     def __init__(self, store: ChunkStore, embedder, rrf_k: int = 60, candidates: int = 50,
-                 reranker=None, rerank_depth: int = 30):
+                 reranker=None, rerank_depth: int = 30, injection_filter: bool = True):
+        self.injection_filter = injection_filter   # False only in the security experiment's baseline arm
         self.store, self.embedder = store, embedder
         self.rrf_k, self.candidates = rrf_k, candidates
         self.reranker, self.rerank_depth = reranker, rerank_depth
@@ -78,17 +81,18 @@ class Retriever:
             self.store.collection, query=query, using=using, query_filter=flt, limit=limit,
             with_payload=True,
         ).points
-        return _dedupe([Hit(_check(p.payload, workspace_id, owner), p.score) for p in points])
+        return _dedupe([Hit(_check(p.payload, workspace_id, owner, self.injection_filter), p.score)
+                        for p in points])
 
     def dense(self, query: str, *, workspace_id: str, owner: str, k: int = 10) -> list[Hit]:
-        flt = access_filter(workspace_id, owner)
+        flt = access_filter(workspace_id, owner, injection_filter=self.injection_filter)
         with span("retrieve.dense", k=k) as attrs:
             hits = self._query(self.embedder.embed_query(query), "dense", flt, k, workspace_id, owner)
             attrs.update(hits=len(hits), top_score=hits[0].score if hits else None)
         return hits
 
     def bm25(self, query: str, *, workspace_id: str, owner: str, k: int = 10) -> list[Hit]:
-        flt = access_filter(workspace_id, owner)
+        flt = access_filter(workspace_id, owner, injection_filter=self.injection_filter)
         with span("retrieve.bm25", k=k) as attrs:
             idx, vals = bm25_query(query)
             hits = [] if not idx else self._query(models.SparseVector(indices=idx, values=vals),
@@ -128,7 +132,7 @@ class Retriever:
 
     def hybrid_native(self, query: str, *, workspace_id: str, owner: str, k: int = 10) -> list[Hit]:
         """Qdrant's built-in RRF, for comparison with hybrid() in Experiment 1."""
-        flt = access_filter(workspace_id, owner)
+        flt = access_filter(workspace_id, owner, injection_filter=self.injection_filter)
         with span("retrieve.hybrid_native", k=k, candidates=self.candidates) as attrs:
             if not self.store.client.collection_exists(self.store.collection):
                 return []
@@ -144,7 +148,8 @@ class Retriever:
                 query=models.RrfQuery(rrf=models.Rrf(k=self.rrf_k)),
                 query_filter=flt, limit=k, with_payload=True,
             ).points
-            hits = _dedupe([Hit(_check(p.payload, workspace_id, owner), p.score) for p in points])
+            hits = _dedupe([Hit(_check(p.payload, workspace_id, owner, self.injection_filter), p.score)
+                            for p in points])
             attrs["hits"] = len(hits)
         return hits
 

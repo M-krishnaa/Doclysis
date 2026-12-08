@@ -51,6 +51,13 @@ class Settings(BaseSettings):
     # Output sanitization (Step 12, spec 7.9 C). Off only for the injection experiment's
     # baseline arm. Approved URLs match by prefix; none by default.
     output_sanitize: bool = True
+    # Security experiment switches (Step 13c, spec 8). Never change these in the app:
+    # delimit_sources wraps chunks in <source> tags with the untrusted-data rule;
+    # verify_answers runs the citation verifier; system_canary adds a secret to the
+    # system prompt so canary-extraction attacks can be measured.
+    delimit_sources: bool = True
+    verify_answers: bool = True
+    system_canary: str | None = None
     approved_urls: list[str] = []
 
     # Evidence check (Step 4). Set by `uv run python -m eval.calibrate_evidence` on the

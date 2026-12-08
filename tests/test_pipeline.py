@@ -203,3 +203,12 @@ def test_failed_replacement_removes_new_cache_entry(doc_id, store):
     d = get_settings().cache_dir
     assert parse_cache.load(d, "user_a", "1" * 64) is None      # delete could never find it
     assert parse_cache.load(d, "user_a", "0" * 64) is not None  # old version's entry kept
+
+
+def test_plain_reindex_of_a_document_being_replaced_is_refused(doc_id):
+    """Indexing a replacement without its new version would re-index the old file."""
+    with get_sessionmaker()() as s:
+        s.get(Document, doc_id).status = "replacing"
+        s.commit()
+    assert index_document(doc_id, deps()) == "replacing"
+    assert status(doc_id) == "replacing"

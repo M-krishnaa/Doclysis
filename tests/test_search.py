@@ -87,7 +87,7 @@ def test_filter_runs_inside_the_query(retriever, monkeypatch):
 
 def test_broken_filter_raises_instead_of_leaking(retriever, monkeypatch):
     from qdrant_client import models
-    monkeypatch.setattr(search, "access_filter", lambda ws, owner: models.Filter())  # filters nothing
+    monkeypatch.setattr(search, "access_filter", lambda ws, owner, **kw: models.Filter())  # filters nothing
     with pytest.raises(AccessViolation):
         retriever.dense(TEXT, workspace_id="WSA", owner="user_a", k=50)
 

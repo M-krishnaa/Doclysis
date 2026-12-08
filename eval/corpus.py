@@ -22,7 +22,7 @@ from docylsis.config import get_settings
 from docylsis.db.models import Document, Workspace
 from docylsis.db.session import get_sessionmaker
 from docylsis.ingestion.pipeline import IndexDeps, index_document
-from docylsis.workspace.service import (UploadRejected, create_workspace, delete_document,
+from docylsis.workspace.service import (UploadRejected, content_hash, create_workspace, delete_document,
                                        safe_filename, upload_document)
 from eval.gold.validate_gold import CUAD_PDF, GoldItem
 
@@ -81,13 +81,18 @@ def load(paths: list[Path], deps: IndexDeps, owner: str = OWNER, state_path: Pat
     for n, path in enumerate(paths, 1):
         with get_sessionmaker()() as s:
             try:
-                doc, _ = upload_document(s, owner=owner, workspace_id=ws_id, filename=path.name,
-                                         data=path.read_bytes(), sensitive=False,
-                                         uploads_dir=settings.uploads_dir, max_bytes=settings.max_upload_bytes)
+                data = path.read_bytes()
+                doc, outcome = upload_document(s, owner=owner, workspace_id=ws_id, filename=path.name,
+                                               data=data, sensitive=False,
+                                               uploads_dir=settings.uploads_dir, max_bytes=settings.max_upload_bytes)
             except UploadRejected as e:
                 failed[path.name] = e.reason
                 continue
-        status = doc.status if doc.status == "ready" else index_document(doc.id, deps)
+        if outcome == "replace":   # a changed file: index the new version, as the API does
+            status = index_document(doc.id, deps, new_version=doc.version + 1, new_hash=content_hash(data),
+                                    new_sensitive=False)
+        else:
+            status = doc.status if doc.status == "ready" else index_document(doc.id, deps)
         if status == "ready":
             documents[doc.filename] = doc.id
         else:

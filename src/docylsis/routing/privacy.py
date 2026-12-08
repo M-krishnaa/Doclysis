@@ -96,8 +96,8 @@ def ensure_remote_allowed(decision: PrivacyDecision, pack: ContextPack) -> None:
 
 
 def rebuild_for_remote(question: str, hits: list[Hit], *, budget: ModelBudget, fixed_text: str, max_chunks: int,
-                       user_local_only: bool) -> tuple[ContextPack, PrivacyDecision]:
+                       user_local_only: bool, delimit: bool = True) -> tuple[ContextPack, PrivacyDecision]:
     """Escalation rebuild: a new pack for the remote budget, and a fresh privacy decision on it."""
     with span("escalation.rebuild", model=budget.name):
-        pack = build_context(hits, budget=budget, fixed_text=fixed_text, max_chunks=max_chunks)
+        pack = build_context(hits, budget=budget, fixed_text=fixed_text, max_chunks=max_chunks, delimit=delimit)
         return pack, decide_privacy(question, pack, user_local_only=user_local_only)

@@ -72,6 +72,11 @@ def index_document(document_id: str, deps: IndexDeps, new_version: int | None = 
             log.warning("index_document: %s no longer exists", document_id)
             return "missing"
         replacing = new_version is not None
+        if not replacing and doc.status == "replacing":
+            # A replacement must be indexed with its new version and hash; indexing
+            # without them would silently re-index the old file and report "ready".
+            log.error("index_document: %s is being replaced; pass new_version and new_hash", document_id)
+            return "replacing"
         version = new_version if replacing else doc.version
         file_hash = new_hash if replacing else doc.content_hash
         sensitive = new_sensitive if replacing and new_sensitive is not None else doc.sensitive
