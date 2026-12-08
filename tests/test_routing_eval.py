@@ -55,3 +55,26 @@ def test_p95_and_recorder_times_failed_calls():
     except RuntimeError:
         pass
     assert len(r.calls) == 1 and r.calls[0][1] == "hi" and r.model == "m"
+
+
+def test_run_arm_resumes_and_checkpoints(tmp_path, monkeypatch):
+    import json
+
+    from eval import run_routing
+    calls = []
+
+    def fake_ask(question, **kw):
+        calls.append(question)
+        return NS(status="abstained", reason="insufficient_evidence", route=None, escalated=False, route_reason="",
+                  escalation_note="", claims=[])
+
+    monkeypatch.setattr(run_routing, "ask", fake_ask)
+    a, b = item(), item().model_copy(update={"id": "q002", "question": "Second?"})
+    progress = tmp_path / "p.jsonl"
+    done = {("adaptive", "q001"): {"arm": "adaptive", "id": "q001", "correct": True}}
+    small, strong = Recorder(NS(model="s")), Recorder(NS(model="b"))
+    rows = run_routing.run_arm("adaptive", [a, b], "W", "u", NS(retriever=None, scanner=None), small, strong,
+                               NS(model_copy=lambda update: None), done=done, progress=progress)
+    assert calls == ["Second?"] and [r["id"] for r in rows] == ["q001", "q002"]
+    saved = [json.loads(line) for line in progress.read_text().splitlines()]
+    assert [r["id"] for r in saved] == ["q002"] and "strong_prompts" not in saved[0]

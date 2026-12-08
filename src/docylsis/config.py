@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     # 127.0.0.1, not localhost: on Windows "localhost" tries IPv6 first and each new
     # connection waits ~2 s before falling back (measured: 2057 ms vs 12 ms per call).
     qdrant_url: str = "http://127.0.0.1:6333"
+    # seconds per Qdrant request; the client default (5 s) failed under memory pressure
+    # while a 9B model was loaded (Experiment 2)
+    qdrant_timeout: int = 30
     qdrant_collection: str = "chunks"
     # BM25 needs the average document length; ~ the mean chunk length in words.
     bm25_avg_len: float = 180.0

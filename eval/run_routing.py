@@ -46,6 +46,7 @@ SENSITIVE = ("FTENETWORKS", "CORIOINC", "BerkshireHills")          # prefixes of
 NOT_SENSITIVE = ("SIBANNAC", "CYBERIANOUTPOST", "BLUEROCKRESIDENTIAL")
 SENSITIVE_OWNER = "eval-sensitive"
 SENSITIVE_STATE = corpus_mod.RUNS_DIR / "corpus-sensitive.json"
+PROGRESS = corpus_mod.RUNS_DIR / "routing-progress.jsonl"   # one row per finished question; a rerun resumes
 
 
 @dataclass
@@ -106,11 +107,16 @@ def p95(values: list[float]) -> float:
 # --- running --------------------------------------------------------------------------
 
 def run_arm(arm: str, items: list[GoldItem], ws: str, owner: str, deps, small: Recorder, strong: Recorder,
-            base) -> list[dict]:
+            base, done: dict | None = None, progress: Path | None = None) -> list[dict]:
+    """done: rows already finished, (arm, id) -> row, from an interrupted run.
+    progress: file each new row is appended to (without its prompts)."""
     cfg = ARMS[arm]
     settings = base.model_copy(update={"force_remote": cfg["force_remote"]})
     rows = []
     for n, item in enumerate(items, 1):
+        if done and (arm, item.id) in done:
+            rows.append(done[(arm, item.id)])
+            continue
         small.calls.clear(); strong.calls.clear()
         t0 = time.perf_counter()
         r = ask(item.question, workspace_id=ws, owner=owner, retriever=deps.retriever, llm=small, settings=settings,
@@ -128,6 +134,9 @@ def run_arm(arm: str, items: list[GoldItem], ws: str, owner: str, deps, small: R
             "strong_prompts": [c[1] for c in strong.calls],
             "answer": answer_text(r)[:800], "gold": item.gold_answer, "question": item.question,
         })
+        if progress is not None:
+            with progress.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({k: v for k, v in rows[-1].items() if k != "strong_prompts"}) + "\n")
         print(f"  {arm:13} {n:>2}/{len(items)} {item.id} {total:6.1f}s {r.status:9} {r.reason:22} "
               f"route={r.route} esc={r.escalated} correct={rows[-1]['correct']}", flush=True)
     return rows
@@ -242,11 +251,18 @@ def main() -> int:
     corpus = corpus_mod.load(paths, default_deps())
     print(f"main corpus: {len(corpus.documents)} documents ready")
 
+    done = {}
+    if PROGRESS.exists() and not args.limit:
+        for line in PROGRESS.read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            done[(row["arm"], row["id"])] = row
+        print(f"resuming: {len(done)} questions already done ({PROGRESS.name})")
     rows, t_start = [], time.perf_counter()
     for arm in args.arms.split(","):
-        rows += run_arm(arm, items, corpus.workspace_id, corpus_mod.OWNER, deps, small, strong, base)
+        rows += run_arm(arm, items, corpus.workspace_id, corpus_mod.OWNER, deps, small, strong, base,
+                        done=done, progress=None if args.limit else PROGRESS)
     for r in rows:
-        r.pop("strong_prompts")
+        r.pop("strong_prompts", None)
     summary = summarize(rows)
     sens = None if args.skip_sensitive else sensitive_test(all_items, deps, small, strong, base)
 
@@ -270,6 +286,8 @@ def main() -> int:
                                "sensitive": sens, "rows": rows}, indent=1), encoding="utf-8")
     labels = corpus_mod.RUNS_DIR / f"{run_id}-labels.csv"
     write_labels(rows, labels)
+    if PROGRESS.exists() and not args.limit:
+        PROGRESS.rename(corpus_mod.RUNS_DIR / f"{run_id}-progress.jsonl")
     print(f"\nSaved {run_id} (git {sha}) to eval_runs and {out}\nLabel by hand: {labels}")
     return 0
 

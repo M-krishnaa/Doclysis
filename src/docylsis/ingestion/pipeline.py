@@ -172,7 +172,7 @@ def default_deps() -> IndexDeps:
     from docylsis.retrieval.embed import DIM, Embedder
 
     s = get_settings()
-    client = QdrantClient(location=":memory:") if s.qdrant_url == ":memory:" else QdrantClient(url=s.qdrant_url)
+    client = QdrantClient(location=":memory:") if s.qdrant_url == ":memory:" else QdrantClient(url=s.qdrant_url, timeout=s.qdrant_timeout)
     return IndexDeps(parse=parse_pdf, embedder=Embedder(s.embedding_model),
                      store=ChunkStore(client, s.qdrant_collection, DIM),
                      scanner=load_scanner(s.scanner, s.prompt_guard_model, s.scan_threshold))
