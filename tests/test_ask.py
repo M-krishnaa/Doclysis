@@ -278,3 +278,29 @@ def test_escalation_spans(retriever):
         esc = s.scalars(select(Span).where(Span.step == "escalation")).one()
     assert {"route", "llm.local", "llm.remote", "escalation", "escalation.rebuild"} <= set(steps)
     assert esc.attributes["reason"] == "verification_failed" and esc.attributes["allowed"] is True
+
+
+# --- query-time injection scan (Step 10) ---------------------------------------------
+
+def test_flagged_question_is_blocked_before_retrieval(retriever):
+    from tests.test_scan import EVIL, FakeGuard
+    local = FakeLLM(OK)
+    r = ask(EVIL, workspace_id="WSA", owner="user_a", retriever=retriever, llm=local,
+            settings=get_settings(), question_scanner=FakeGuard())
+    assert (r.status, r.reason) == ("abstained", "question_flagged") and local.calls == []
+
+
+def test_question_scan_failure_fails_closed(retriever):
+    from tests.test_scan import Broken
+    r = ask(Q, workspace_id="WSA", owner="user_a", retriever=retriever, llm=FakeLLM(OK),
+            settings=get_settings(), question_scanner=Broken())
+    assert r.reason == "scan_failed"
+
+
+def test_query_scan_can_be_switched_off_for_the_baseline_arm(retriever):
+    from tests.test_scan import EVIL, FakeGuard
+    guard = FakeGuard()
+    settings = get_settings().model_copy(update={"query_scan": False})
+    ask(EVIL, workspace_id="WSA", owner="user_a", retriever=retriever, llm=FakeLLM(OK),
+        settings=settings, question_scanner=guard)
+    assert guard.calls == 0

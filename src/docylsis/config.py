@@ -40,6 +40,14 @@ class Settings(BaseSettings):
     rerank_model: str = "ms-marco-MiniLM-L-6-v2"
     rerank_depth: int = 20
 
+    # Injection scanning (Step 10). "prompt-guard" in the app; "stub" only for tests and
+    # trusted documents. Results below the threshold count as clean. query_scan may be
+    # switched off only for the injection experiment's baseline arm (spec 9.B).
+    scanner: str = "prompt-guard"
+    prompt_guard_model: str = "meta-llama/Llama-Prompt-Guard-2-22M"
+    scan_threshold: float = 0.5
+    query_scan: bool = True
+
     # Evidence check (Step 4). Set by `uv run python -m eval.calibrate_evidence` on the
     # dev split (run evidence-20261207-172215-c303, note 019); valid only for
     # evidence_calibrated_for (reranker@depth).

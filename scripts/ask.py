@@ -47,7 +47,8 @@ def main() -> int:
     for item, question in todo:
         t0 = time.perf_counter()
         r = ask(question, workspace_id=state["workspace_id"], owner="eval", retriever=deps.retriever,
-                llm=deps.llm, settings=settings, remote_llm=deps.remote)
+                llm=deps.llm, settings=settings, remote_llm=deps.remote,
+                question_scanner=deps.scanner)
         ms = (time.perf_counter() - t0) * 1000
         print(f"\n=== {item.id + ' ' if item else ''}{question}")
         if item:

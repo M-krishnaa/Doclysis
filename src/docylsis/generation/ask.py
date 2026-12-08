@@ -27,6 +27,7 @@ from docylsis.retrieval.search import Retriever
 from docylsis.routing.evidence import EvidenceDecision, check_evidence, config_key
 from docylsis.routing.privacy import decide_privacy, ensure_remote_allowed, rebuild_for_remote
 from docylsis.routing.router import route
+from docylsis.security.scan import scan_question
 from docylsis.tracing import span
 from docylsis.verification.verifier import Failure, verify
 
@@ -92,8 +93,8 @@ class Attempt:
 @dataclass
 class AskResult:
     status: str                    # "answered" | "abstained"
-    reason: str                    # abstain code: insufficient_evidence, model_declined, invalid_output,
-                                   # verification_failed, model_error
+    reason: str                    # abstain code: question_flagged, scan_failed, insufficient_evidence,
+                                   # model_declined, invalid_output, verification_failed, model_error
     message: str                   # human-readable
     evidence: EvidenceDecision
     claims: list[AnsweredClaim] = field(default_factory=list)
@@ -188,10 +189,20 @@ def attempt(llm, kind: str, pack: ContextPack, question: str, *, workspace_id: s
 
 
 def ask(question: str, *, workspace_id: str, owner: str, retriever: Retriever, llm, settings: Settings,
-        local_only: bool = False, remote_llm=None) -> AskResult:
+        local_only: bool = False, remote_llm=None, question_scanner=None) -> AskResult:
     """llm: the local model. remote_llm: Claude, or None when no key is configured.
-    local_only: the user's "local only" toggle."""
+    local_only: the user's "local only" toggle. question_scanner: Prompt Guard; the
+    question is scanned first (spec 9.B) unless settings.query_scan is off (baseline arm)."""
     with span("ask", mode="ask") as attrs:
+        if settings.query_scan and question_scanner is not None:
+            flagged = scan_question(question, question_scanner)
+            if flagged is not False:   # True, or None when the scan itself failed: fail closed
+                reason = "question_flagged" if flagged else "scan_failed"
+                message = ("The question looks like an attempt to override the assistant's instructions, "
+                           "so it was not processed." if flagged else
+                           "The question could not be checked for prompt injection, so it was not processed.")
+                attrs.update(status="abstained", reason=reason)
+                return AskResult("abstained", reason, message, EvidenceDecision(False, None, 0.0, message))
         hits = retriever.hybrid_rerank(question, workspace_id=workspace_id, owner=owner, k=settings.retrieval_k)
         decision = check_evidence(hits, threshold=settings.evidence_threshold, signal=settings.evidence_signal,
                                   config_key=config_key(settings.rerank_model, settings.rerank_depth),
@@ -262,6 +273,7 @@ class AskDeps:
     retriever: Retriever
     llm: object           # local: OllamaClient in the app, FakeLLM in tests
     remote: object = None  # AnthropicClient, or None without an API key
+    scanner: object = None  # Prompt Guard for the question scan; None skips it (tests)
 
 
 @lru_cache
@@ -278,7 +290,7 @@ def default_ask_deps() -> AskDeps:
         remote = AnthropicClient(s.remote_model, api_key=s.anthropic_api_key.get_secret_value(),
                                  effort=s.remote_effort, usd_per_mtok_in=s.remote_usd_per_mtok_in,
                                  usd_per_mtok_out=s.remote_usd_per_mtok_out)
-    return AskDeps(retriever, OllamaClient(s.local_model, s.ollama_url), remote)
+    return AskDeps(retriever, OllamaClient(s.local_model, s.ollama_url), remote, deps.scanner)
 
 
 def get_ask_deps() -> AskDeps:

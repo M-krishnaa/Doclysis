@@ -7,7 +7,7 @@ from docylsis.db.models import Span
 from docylsis.db.session import get_sessionmaker
 from docylsis.ingestion.chunk import chunk_blocks, heading_of
 from docylsis.ingestion.parse import Block
-from docylsis.security.scan import SCANNER_VERSION, scan_chunks
+from docylsis.security.scan import STUB_VERSION, scan_chunks
 
 META = dict(document_id="DOC0001", workspace_id="WS0001", owner="user_a",
             filename="c.pdf", sensitive=False, embedding_model="bge-small-en-v1.5")
@@ -87,7 +87,7 @@ def test_new_chunks_fail_closed_until_scanned():
     assert out[0].scan_status == "pending" and out[0].injection_detected is True
     scanned = scan_chunks(out)
     assert scanned[0].scan_status == "completed" and scanned[0].injection_detected is False
-    assert scanned[0].scanner_version == SCANNER_VERSION
+    assert scanned[0].scanner_version == STUB_VERSION
     assert out[0].scan_status == "pending"  # original not mutated
 
 
@@ -106,7 +106,7 @@ def test_chunk_and_scan_write_spans():
     with get_sessionmaker()() as s:
         rows = {r.step: r for r in s.scalars(select(Span))}
     assert rows["ingest.chunk"].attributes["chunks"] == 1
-    assert rows["ingest.scan"].attributes["scanner_version"] == SCANNER_VERSION
+    assert rows["ingest.scan"].attributes["scanner_version"] == STUB_VERSION
 
 
 def test_tables_are_never_split():

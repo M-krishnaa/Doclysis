@@ -18,7 +18,7 @@ a fake embedder and an in-memory Qdrant.
 import logging
 import shutil
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -30,7 +30,7 @@ from docylsis.ingestion.chunk import chunk_blocks, embed_text
 from docylsis.ingestion.parse import Block, ParseError, parse_pdf
 from docylsis.retrieval.sparse import bm25_document
 from docylsis.retrieval.store import ChunkStore, point_id
-from docylsis.security.scan import scan_chunks
+from docylsis.security.scan import StubScanner, load_scanner, scan_chunks
 from docylsis.tracing import span
 from docylsis.workspace.service import document_path
 
@@ -42,6 +42,7 @@ class IndexDeps:
     parse: Callable[[Path], list[Block]]
     embedder: object  # needs embed_passages(texts) and count_truncated(texts)
     store: ChunkStore
+    scanner: object = field(default_factory=StubScanner)  # default_deps sets Prompt Guard
 
 
 def _update(document_id: str, **fields) -> bool:
@@ -95,7 +96,7 @@ def index_document(document_id: str, deps: IndexDeps, new_version: int | None = 
                 embedding_model=settings.embedding_model,
                 max_words=settings.chunk_max_words, overlap_words=settings.chunk_overlap_words,
             )
-            chunks = scan_chunks(chunks)
+            chunks = scan_chunks(chunks, deps.scanner)
             new_ids = [point_id(c.chunk_id, version) for c in chunks]
             texts = [embed_text(c) for c in chunks]
 
@@ -168,7 +169,8 @@ def default_deps() -> IndexDeps:
     s = get_settings()
     client = QdrantClient(location=":memory:") if s.qdrant_url == ":memory:" else QdrantClient(url=s.qdrant_url)
     return IndexDeps(parse=parse_pdf, embedder=Embedder(s.embedding_model),
-                     store=ChunkStore(client, s.qdrant_collection, DIM))
+                     store=ChunkStore(client, s.qdrant_collection, DIM),
+                     scanner=load_scanner(s.scanner, s.prompt_guard_model, s.scan_threshold))
 
 
 def get_indexer() -> Callable[..., str]:
