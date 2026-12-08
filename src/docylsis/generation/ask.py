@@ -23,6 +23,7 @@ from docylsis.generation.context import ContextPack, ModelBudget, build_context,
 from docylsis.generation.llm import DegenerateOutput, LLMError
 from docylsis.retrieval.search import Retriever
 from docylsis.routing.evidence import EvidenceDecision, check_evidence, config_key
+from docylsis.routing.privacy import decide_privacy
 from docylsis.tracing import span
 from docylsis.verification.verifier import Failure, verify
 
@@ -82,6 +83,8 @@ class AskResult:
     prompt_tokens_estimated: int | None = None   # our estimate (context builder)
     completion_tokens: int | None = None
     failures: list[Failure] = field(default_factory=list)   # verifier findings when verification failed
+    local_only: bool | None = None                          # privacy decision (None: no context was built)
+    privacy_reasons: tuple[str, ...] = ()
 
 
 def user_message(question: str, context_text: str) -> str:
@@ -103,7 +106,10 @@ def to_claims(answer: ModelAnswer, pack: ContextPack) -> list[AnsweredClaim]:
     return out
 
 
-def ask(question: str, *, workspace_id: str, owner: str, retriever: Retriever, llm, settings: Settings) -> AskResult:
+def ask(question: str, *, workspace_id: str, owner: str, retriever: Retriever, llm, settings: Settings,
+        local_only: bool = False) -> AskResult:
+    """local_only: the user's "local only" toggle. Every answer is local until the router
+    (Step 9); the privacy decision is made and recorded now, on the final context."""
     with span("ask", mode="ask") as attrs:
         hits = retriever.hybrid_rerank(question, workspace_id=workspace_id, owner=owner, k=settings.retrieval_k)
         decision = check_evidence(hits, threshold=settings.evidence_threshold, signal=settings.evidence_signal,
@@ -116,8 +122,10 @@ def ask(question: str, *, workspace_id: str, owner: str, retriever: Retriever, l
         budget = local_budget(settings)
         pack = build_context(hits, budget=budget, fixed_text=SYSTEM + user_message(question, ""),
                              max_chunks=settings.context_max_chunks)
+        privacy = decide_privacy(question, pack, user_local_only=local_only)
         result = AskResult("abstained", "", "", decision, context_chunk_ids=pack.chunk_ids, model=llm.model,
-                           prompt_tokens_estimated=pack.prompt_tokens)
+                           prompt_tokens_estimated=pack.prompt_tokens, local_only=privacy.local_only,
+                           privacy_reasons=privacy.reasons)
         messages = [{"role": "system", "content": SYSTEM},
                     {"role": "user", "content": user_message(question, pack.context_text)}]
         with span("llm.local", model=llm.model, num_ctx=budget.context_window,

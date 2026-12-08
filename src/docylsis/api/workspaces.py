@@ -81,7 +81,8 @@ async def upload_document(
         # 202: accepted; the old version stays live until the new one is indexed.
         response.status_code = 202
         version = doc.version + 1
-        background.add_task(indexer, doc.id, new_version=version, new_hash=service.content_hash(data))
+        background.add_task(indexer, doc.id, new_version=version, new_hash=service.content_hash(data),
+                            new_sensitive=sensitive)
     else:
         background.add_task(indexer, doc.id)  # runs after the response is sent
     return {"document_id": doc.id, "filename": doc.filename, "version": version,
@@ -132,6 +133,7 @@ def delete_workspace(workspace_id: str, session: SessionDep, user: UserDep, stor
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
+    local_only: bool = False   # the UI's "local only" toggle: never sent to a remote model
 
 
 AskDepsDep = Annotated[AskDeps, Depends(get_ask_deps)]
@@ -145,5 +147,5 @@ def ask_question(workspace_id: str, body: AskRequest, session: SessionDep, user:
     except service.WorkspaceNotFound:
         raise HTTPException(404, "workspace not found")
     result = ask(body.question, workspace_id=workspace_id, owner=user, retriever=deps.retriever, llm=deps.llm,
-                 settings=get_settings())
+                 settings=get_settings(), local_only=body.local_only)
     return dataclasses.asdict(result)

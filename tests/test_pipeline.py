@@ -117,6 +117,26 @@ def test_failed_replacement_keeps_old_version_live(doc_id, store):
     assert (r.version, r.content_hash, r.status) == (1, "0" * 64, "replace_failed")
 
 
+def sensitive_flags(store) -> set[bool]:
+    pts, _ = store.client.scroll(store.collection, limit=1000)
+    return {p.payload["sensitive"] for p in pts}
+
+
+def test_replacement_takes_the_sensitivity_chosen_with_it(doc_id, store):
+    start_replacement(doc_id, store)                     # the fixture document is sensitive
+    assert sensitive_flags(store) == {True}
+    status = index_document(doc_id, deps(parse=lambda _p: NEW_BLOCKS, store=store),
+                            new_version=2, new_hash="1" * 64, new_sensitive=False)
+    assert status == "ready" and sensitive_flags(store) == {False} and row(doc_id).sensitive is False
+
+
+def test_failed_replacement_keeps_old_sensitivity(doc_id, store):
+    start_replacement(doc_id, store)
+    index_document(doc_id, deps(embedder=FakeEmbedder(fail=True), store=store),
+                   new_version=2, new_hash="1" * 64, new_sensitive=False)
+    assert row(doc_id).sensitive is True and sensitive_flags(store) == {True}
+
+
 def test_document_deleted_while_indexing_leaves_no_points(doc_id, store):
     def parse_then_delete(_path):
         with get_sessionmaker()() as s:   # the user deletes the document mid-indexing

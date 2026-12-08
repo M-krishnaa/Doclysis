@@ -142,3 +142,13 @@ def test_model_loop_is_invalid_output_not_server_error(retriever):
         def complete(self, messages, **kw):
             raise DegenerateOutput("prediction aborted, token repeat limit reached")
     assert run(retriever, Loops()).reason == "invalid_output"
+
+
+def test_ask_records_privacy_decision(retriever):
+    good = reply(("Yes.", [GOOD], "with thirty days notice"))
+    assert run(retriever, FakeLLM(good)).local_only is False
+    r = ask(Q, workspace_id="WSA", owner="user_a", retriever=retriever, llm=FakeLLM(good),
+            settings=get_settings(), local_only=True)
+    assert r.local_only is True and r.privacy_reasons == ("user_local_only",)
+    r = run(retriever, FakeLLM(good), question=Q + " email me at a@b.com")
+    assert "pattern:email" in r.privacy_reasons

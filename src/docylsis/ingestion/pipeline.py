@@ -57,9 +57,13 @@ def _update(document_id: str, **fields) -> bool:
 
 
 def index_document(document_id: str, deps: IndexDeps, new_version: int | None = None,
-                   new_hash: str | None = None) -> str:
-    """Index a document, or with new_version/new_hash replace it. Returns the final
-    status. Never raises: it runs where nobody could catch it."""
+                   new_hash: str | None = None, new_sensitive: bool | None = None) -> str:
+    """Index a document, or with new_version/new_hash/new_sensitive replace it. Returns the
+    final status. Never raises: it runs where nobody could catch it.
+
+    A replacement carries the sensitivity chosen with it: the new chunks are written
+    with that flag, and the row takes it at the commit point (Step 8). Without this a
+    re-upload marked sensitive would be indexed as non-sensitive."""
     settings = get_settings()
     with get_sessionmaker()() as s:
         doc = s.get(Document, document_id)
@@ -69,6 +73,7 @@ def index_document(document_id: str, deps: IndexDeps, new_version: int | None = 
         replacing = new_version is not None
         version = new_version if replacing else doc.version
         file_hash = new_hash if replacing else doc.content_hash
+        sensitive = new_sensitive if replacing and new_sensitive is not None else doc.sensitive
         if not replacing:
             doc.status = "indexing"
             s.commit()
@@ -77,7 +82,7 @@ def index_document(document_id: str, deps: IndexDeps, new_version: int | None = 
     new_ids: list[str] = []
     path = document_path(settings.uploads_dir, doc.workspace_id, doc.id, version, doc.filename)
     with span("ingest", document_id=document_id, version=version, replacing=replacing,
-              sensitive=doc.sensitive) as attrs:
+              sensitive=sensitive) as attrs:
         try:
             blocks = parse_cache.load(settings.cache_dir, doc.owner, file_hash)
             attrs["parse_cache"] = "hit" if blocks is not None else "miss"
@@ -86,7 +91,7 @@ def index_document(document_id: str, deps: IndexDeps, new_version: int | None = 
                 parse_cache.save(settings.cache_dir, doc.owner, file_hash, blocks)
             chunks = chunk_blocks(
                 blocks, document_id=doc.id, workspace_id=doc.workspace_id, owner=doc.owner,
-                filename=doc.filename, sensitive=doc.sensitive,
+                filename=doc.filename, sensitive=sensitive,
                 embedding_model=settings.embedding_model,
                 max_words=settings.chunk_max_words, overlap_words=settings.chunk_overlap_words,
             )
@@ -104,7 +109,7 @@ def index_document(document_id: str, deps: IndexDeps, new_version: int | None = 
                 deps.store.upsert(chunks, dense, sparse, version)
 
             # Commit point: the row now names the new version.
-            fields = dict(version=version, content_hash=new_hash) if replacing else {}
+            fields = dict(version=version, content_hash=new_hash, sensitive=sensitive) if replacing else {}
             alive = _update(document_id, status="ready", **fields)
         except Exception as exc:
             attrs.update(failed=True, error_type=type(exc).__name__,

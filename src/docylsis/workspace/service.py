@@ -158,6 +158,12 @@ def upload_document(
         if existing is not None:
             attrs["document_id"] = existing.id
             if existing.content_hash == digest:
+                if existing.sensitive != sensitive:
+                    # Same file, other sensitivity: refuse rather than silently keep the old
+                    # flag. Changing it in place would mean rewriting every chunk payload.
+                    attrs["outcome"] = "sensitivity_conflict"
+                    raise UploadRejected(409, "this file is already uploaded with a different sensitivity "
+                                              "setting; delete it and upload it again to change it")
                 attrs["outcome"] = "duplicate"
                 return existing, "duplicate"
             if existing.status in BUSY_STATUSES:

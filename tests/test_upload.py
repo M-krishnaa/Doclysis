@@ -86,11 +86,29 @@ def test_same_name_new_content_starts_replacement(client, indexer):
     assert resp.status_code == 202
     assert resp.json()["version"] == 2 and resp.json()["status"] == "replacing"
     assert count_documents() == 1
-    assert indexer.calls[-1] == (doc_id, {"new_version": 2, "new_hash": hashlib.sha256(new).hexdigest()})
+    assert indexer.calls[-1] == (doc_id, {"new_version": 2, "new_hash": hashlib.sha256(new).hexdigest(),
+                                          "new_sensitive": False})
     v2 = get_settings().uploads_dir / ws / doc_id / "v2" / "contract.pdf"
     assert v2.read_bytes() == new
     with get_sessionmaker()() as s:  # row still describes v1 until indexing succeeds
         assert s.get(Document, doc_id).version == 1
+
+
+def test_replacement_carries_its_own_sensitivity(client, indexer):
+    ws = make_workspace(client)
+    doc_id = upload(client, ws, sensitive="false").json()["document_id"]
+    set_status(doc_id, "ready")
+    assert upload(client, ws, data=PDF + b"changed", sensitive="true").status_code == 202
+    assert indexer.calls[-1][1]["new_sensitive"] is True
+
+
+def test_same_file_with_other_sensitivity_is_refused(client):
+    ws = make_workspace(client)
+    doc_id = upload(client, ws, sensitive="false").json()["document_id"]
+    resp = upload(client, ws, sensitive="true")
+    assert resp.status_code == 409 and "sensitivity" in resp.json()["detail"]
+    with get_sessionmaker()() as s:
+        assert s.get(Document, doc_id).sensitive is False
 
 
 def test_replacement_refused_while_busy(client):
