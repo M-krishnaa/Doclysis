@@ -3,6 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -53,10 +54,24 @@ class Settings(BaseSettings):
     # Local model (Step 6), served by Ollama. 127.0.0.1 for the same reason as Qdrant.
     local_model: str = "qwen2.5:3b"
     ollama_url: str = "http://127.0.0.1:11434"
+
+    # Remote model (Step 9): Claude through the official SDK (note 024). The key is read
+    # from DOCYLSIS_ANTHROPIC_API_KEY or ANTHROPIC_API_KEY (environment or .env). Without
+    # a key the router keeps every request local. Prices: Claude Haiku 5.5, prompts up
+    # to 100K tokens, USD per million tokens; output tokens include thinking.
+    anthropic_api_key: SecretStr | None = Field(
+        default=None, validation_alias=AliasChoices("DOCYLSIS_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"))
+    remote_model: str = "claude-haiku-5-5"
+    remote_effort: str = "low"
+    remote_usd_per_mtok_in: float = 0.10
+    remote_usd_per_mtok_out: float = 0.50
+    # Router (Step 9): a document counts as "involved" when one of its context chunks
+    # has at least this reranker score. Tuned on dev (note 024).
+    router_doc_score: float = 3.0
     local_num_ctx: int = 4096
     local_answer_tokens: int = 768
     remote_context_tokens: int = 32000
-    remote_answer_tokens: int = 1024
+    remote_answer_tokens: int = 4096   # thinking + answer (adaptive thinking is on)
 
 
 @lru_cache

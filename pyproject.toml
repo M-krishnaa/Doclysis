@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.20.1",
+    "anthropic>=2.18.0",
     "docling>=2.156.0",
     "fastapi>=0.165.2",
     "pydantic>=2.14.4",

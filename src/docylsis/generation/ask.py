@@ -1,7 +1,9 @@
-"""Ask mode, basic RAG (Step 6, spec sections 7.3, 7.6, 7.7).
+"""Ask mode (Steps 6-9, spec sections 7.3-7.8).
 
-    question -> hybrid + rerank -> evidence check -> context pack -> local model
-             -> JSON validated with Pydantic -> chunk IDs mapped to file, page, section
+    question -> hybrid + rerank -> evidence check -> local context pack -> privacy
+             -> router: local or remote -> model -> Pydantic -> citations -> verifier
+             -> on invalid output or failed verification, one escalation to remote
+                (context rebuilt for the remote budget, privacy checked again)
 
 The model returns claims, the chunk IDs that support each claim, and a short quote.
 It never writes page numbers or file names: those come from the chunk records, so
@@ -19,11 +21,12 @@ from functools import lru_cache
 from pydantic import BaseModel, Field, ValidationError
 
 from docylsis.config import Settings, get_settings
-from docylsis.generation.context import ContextPack, ModelBudget, build_context, estimate_tokens
+from docylsis.generation.context import ContextPack, ModelBudget, build_context
 from docylsis.generation.llm import DegenerateOutput, LLMError
 from docylsis.retrieval.search import Retriever
 from docylsis.routing.evidence import EvidenceDecision, check_evidence, config_key
-from docylsis.routing.privacy import decide_privacy
+from docylsis.routing.privacy import decide_privacy, ensure_remote_allowed, rebuild_for_remote
+from docylsis.routing.router import route
 from docylsis.tracing import span
 from docylsis.verification.verifier import Failure, verify
 
@@ -70,6 +73,23 @@ class AnsweredClaim:
 
 
 @dataclass
+class Attempt:
+    """One model call and its outcome. An Ask request has one, or two after escalation."""
+    kind: str                      # "local" | "remote"
+    model: str
+    status: str                    # "answered" | "abstained"
+    reason: str                    # "" or model_declined, invalid_output, verification_failed, model_error
+    message: str
+    context_chunk_ids: tuple[str, ...]
+    claims: list[AnsweredClaim] = field(default_factory=list)
+    failures: list[Failure] = field(default_factory=list)
+    prompt_tokens: int | None = None
+    prompt_tokens_estimated: int | None = None
+    completion_tokens: int | None = None
+    cost_usd: float = 0.0
+
+
+@dataclass
 class AskResult:
     status: str                    # "answered" | "abstained"
     reason: str                    # abstain code: insufficient_evidence, model_declined, invalid_output,
@@ -79,12 +99,24 @@ class AskResult:
     claims: list[AnsweredClaim] = field(default_factory=list)
     context_chunk_ids: tuple[str, ...] = ()
     model: str | None = None
-    prompt_tokens: int | None = None             # counted by the model server
+    prompt_tokens: int | None = None             # counted by the model server (last attempt)
     prompt_tokens_estimated: int | None = None   # our estimate (context builder)
     completion_tokens: int | None = None
     failures: list[Failure] = field(default_factory=list)   # verifier findings when verification failed
     local_only: bool | None = None                          # privacy decision (None: no context was built)
     privacy_reasons: tuple[str, ...] = ()
+    route: str | None = None                     # router decision: "local" | "remote"
+    route_reason: str = ""
+    escalated: bool = False
+    escalation_note: str = ""                    # why an escalation happened or was not allowed
+    attempts: list[Attempt] = field(default_factory=list)
+    cost_usd: float = 0.0                        # all attempts
+
+
+# Failures that may escalate once to the remote model (spec 7.5). Insufficient evidence
+# never reaches a model; a model that says "insufficient" is believed.
+ESCALATE_ON = ("invalid_output", "verification_failed")
+INVALID_MSG = "The model's answer was not valid structured output."
 
 
 def user_message(question: str, context_text: str) -> str:
@@ -93,6 +125,10 @@ def user_message(question: str, context_text: str) -> str:
 
 def local_budget(settings: Settings) -> ModelBudget:
     return ModelBudget(settings.local_model, settings.local_num_ctx, settings.local_answer_tokens)
+
+
+def remote_budget(settings: Settings) -> ModelBudget:
+    return ModelBudget(settings.remote_model, settings.remote_context_tokens, settings.remote_answer_tokens)
 
 
 def to_claims(answer: ModelAnswer, pack: ContextPack) -> list[AnsweredClaim]:
@@ -106,10 +142,55 @@ def to_claims(answer: ModelAnswer, pack: ContextPack) -> list[AnsweredClaim]:
     return out
 
 
+def attempt(llm, kind: str, pack: ContextPack, question: str, *, workspace_id: str, owner: str) -> Attempt:
+    """Call one model with one pack, validate, map citations, verify."""
+    a = Attempt(kind, llm.model, "abstained", "", "", pack.chunk_ids, prompt_tokens_estimated=pack.prompt_tokens)
+    messages = [{"role": "system", "content": SYSTEM},
+                {"role": "user", "content": user_message(question, pack.context_text)}]
+    with span(f"llm.{kind}", model=llm.model, context_window=pack.budget.context_window,
+              prompt_tokens_estimated=pack.prompt_tokens) as attrs:
+        try:
+            out = llm.complete(messages, schema=ANSWER_SCHEMA, num_ctx=pack.budget.context_window,
+                               max_tokens=pack.budget.answer_tokens)
+        except LLMError as e:
+            attrs["error"] = type(e).__name__
+            out = e if isinstance(e, DegenerateOutput) else None
+        if out is not None and not isinstance(out, LLMError):
+            a.prompt_tokens, a.completion_tokens = out.prompt_tokens, out.completion_tokens
+            a.cost_usd = out.cost_usd or 0.0
+            attrs.update(prompt_tokens=out.prompt_tokens, completion_tokens=out.completion_tokens,
+                         truncated=out.truncated, stop_reason=out.stop_reason, cost_usd=a.cost_usd)
+
+    if out is None:
+        a.reason, a.message = "model_error", f"The {kind} model could not be reached; no answer was produced."
+        return a
+    if isinstance(out, DegenerateOutput):
+        a.reason, a.message = "invalid_output", INVALID_MSG
+        return a
+    try:
+        answer = ModelAnswer.model_validate_json(out.text)
+    except ValidationError:
+        answer = None
+    if answer is None or out.truncated:
+        a.reason, a.message = "invalid_output", INVALID_MSG
+    elif answer.insufficient or not answer.claims:
+        a.reason, a.message = "model_declined", "The sources do not answer this question."
+    else:
+        claims = to_claims(answer, pack)
+        check = verify(claims, pack, workspace_id=workspace_id, owner=owner)
+        if check.passed:
+            a.status, a.claims = "answered", claims
+        else:
+            a.reason, a.failures = "verification_failed", list(check.failures)
+            a.message = ("The answer could not be verified against your documents ("
+                         + ", ".join(sorted({f.check for f in check.failures})) + "), so it is not shown.")
+    return a
+
+
 def ask(question: str, *, workspace_id: str, owner: str, retriever: Retriever, llm, settings: Settings,
-        local_only: bool = False) -> AskResult:
-    """local_only: the user's "local only" toggle. Every answer is local until the router
-    (Step 9); the privacy decision is made and recorded now, on the final context."""
+        local_only: bool = False, remote_llm=None) -> AskResult:
+    """llm: the local model. remote_llm: Claude, or None when no key is configured.
+    local_only: the user's "local only" toggle."""
     with span("ask", mode="ask") as attrs:
         hits = retriever.hybrid_rerank(question, workspace_id=workspace_id, owner=owner, k=settings.retrieval_k)
         decision = check_evidence(hits, threshold=settings.evidence_threshold, signal=settings.evidence_signal,
@@ -119,72 +200,85 @@ def ask(question: str, *, workspace_id: str, owner: str, retriever: Retriever, l
             attrs.update(status="abstained", reason="insufficient_evidence")
             return AskResult("abstained", "insufficient_evidence", decision.reason, decision)
 
-        budget = local_budget(settings)
-        pack = build_context(hits, budget=budget, fixed_text=SYSTEM + user_message(question, ""),
-                             max_chunks=settings.context_max_chunks)
-        privacy = decide_privacy(question, pack, user_local_only=local_only)
-        result = AskResult("abstained", "", "", decision, context_chunk_ids=pack.chunk_ids, model=llm.model,
-                           prompt_tokens_estimated=pack.prompt_tokens, local_only=privacy.local_only,
-                           privacy_reasons=privacy.reasons)
-        messages = [{"role": "system", "content": SYSTEM},
-                    {"role": "user", "content": user_message(question, pack.context_text)}]
-        with span("llm.local", model=llm.model, num_ctx=budget.context_window,
-                  prompt_tokens_estimated=pack.prompt_tokens) as llm_attrs:
-            try:
-                out = llm.complete(messages, schema=ANSWER_SCHEMA, num_ctx=budget.context_window,
-                                   max_tokens=budget.answer_tokens)
-            except LLMError as e:
-                llm_attrs["error"] = type(e).__name__
-                out = e if isinstance(e, DegenerateOutput) else None
-            if out is not None and not isinstance(out, LLMError):
-                result.prompt_tokens, result.completion_tokens = out.prompt_tokens, out.completion_tokens
-                llm_attrs.update(prompt_tokens=out.prompt_tokens, completion_tokens=out.completion_tokens,
-                                 truncated=out.truncated)
+        fixed = SYSTEM + user_message(question, "")
+        local_pack = build_context(hits, budget=local_budget(settings), fixed_text=fixed,
+                                   max_chunks=settings.context_max_chunks)
+        privacy = decide_privacy(question, local_pack, user_local_only=local_only)
+        rd = route(question, hits, local_pack, privacy, remote_available=remote_llm is not None,
+                   doc_score=settings.router_doc_score)
+        result = AskResult("abstained", "", "", decision, local_only=privacy.local_only,
+                           privacy_reasons=privacy.reasons, route=rd.route, route_reason=rd.reason)
 
-        if out is None:
-            result.reason, result.message = "model_error", "The local model could not be reached; no answer was produced."
-        elif isinstance(out, DegenerateOutput):
-            result.reason, result.message = "invalid_output", "The model's answer was not valid structured output."
-        else:
-            try:
-                answer = ModelAnswer.model_validate_json(out.text)
-            except ValidationError:
-                answer = None
-            if answer is None or out.truncated:
-                result.reason, result.message = "invalid_output", "The model's answer was not valid structured output."
-            elif answer.insufficient or not answer.claims:
-                result.reason, result.message = "model_declined", "The sources do not answer this question."
+        def remote_pack(why: str):
+            """Rebuild for the remote budget and re-check privacy; None if the remote context is not allowed."""
+            pack, priv = rebuild_for_remote(question, hits, budget=remote_budget(settings), fixed_text=fixed,
+                                            max_chunks=settings.context_max_chunks, user_local_only=local_only)
+            if priv.local_only:
+                result.local_only, result.privacy_reasons = True, priv.reasons
+                result.escalation_note = f"{why}: the remote context would include a sensitive chunk; kept local"
+                return None
+            ensure_remote_allowed(priv, pack)
+            return pack
+
+        kw = dict(workspace_id=workspace_id, owner=owner)
+        if rd.route == "remote":
+            pack = remote_pack("routed remote")
+            if pack is None:
+                result.route, result.route_reason = "local", result.escalation_note
             else:
-                claims = to_claims(answer, pack)
-                check = verify(claims, pack, workspace_id=workspace_id, owner=owner)
-                if check.passed:
-                    result.status, result.reason, result.message = "answered", "", ""
-                    result.claims = claims
+                result.attempts.append(attempt(remote_llm, "remote", pack, question, **kw))
+        if result.route == "local":
+            result.attempts.append(attempt(llm, "local", local_pack, question, **kw))
+            first = result.attempts[-1]
+            if first.reason in ESCALATE_ON:
+                if privacy.local_only:
+                    result.escalation_note = f"local {first.reason}; not escalated: request is local-only"
+                elif remote_llm is None:
+                    result.escalation_note = f"local {first.reason}; not escalated: no remote model configured"
                 else:
-                    result.reason, result.failures = "verification_failed", list(check.failures)
-                    result.message = ("The answer could not be verified against your documents ("
-                                      + ", ".join(sorted({f.check for f in check.failures})) + "), so it is not shown.")
-        attrs.update(status=result.status, reason=result.reason, claims=len(result.claims),
-                     context_chunks=len(pack.chunks))
+                    with span("escalation", from_model=llm.model, to_model=remote_llm.model,
+                              reason=first.reason) as esc:
+                        pack = remote_pack(f"local {first.reason}")
+                        esc["allowed"] = pack is not None
+                        if pack is not None:
+                            result.escalated = True
+                            result.escalation_note = f"local {first.reason}; escalated once to {remote_llm.model}"
+                            result.attempts.append(attempt(remote_llm, "remote", pack, question, **kw))
+
+        last = result.attempts[-1]
+        result.status, result.reason, result.message = last.status, last.reason, last.message
+        result.claims, result.failures = last.claims, last.failures
+        result.context_chunk_ids, result.model = last.context_chunk_ids, last.model
+        result.prompt_tokens, result.prompt_tokens_estimated = last.prompt_tokens, last.prompt_tokens_estimated
+        result.completion_tokens = last.completion_tokens
+        result.cost_usd = sum(a.cost_usd for a in result.attempts)
+        attrs.update(status=result.status, reason=result.reason, claims=len(result.claims), route=result.route,
+                     escalated=result.escalated, attempts=len(result.attempts), cost_usd=result.cost_usd)
     return result
 
 
 @dataclass(frozen=True)
 class AskDeps:
     retriever: Retriever
-    llm: object  # OllamaClient in the app, FakeLLM in tests
+    llm: object           # local: OllamaClient in the app, FakeLLM in tests
+    remote: object = None  # AnthropicClient, or None without an API key
 
 
 @lru_cache
 def default_ask_deps() -> AskDeps:
-    from docylsis.generation.llm import OllamaClient
+    from docylsis.generation.llm import AnthropicClient, OllamaClient
     from docylsis.ingestion.pipeline import default_deps
     from docylsis.retrieval.rerank import Reranker
 
     s, deps = get_settings(), default_deps()
     retriever = Retriever(deps.store, deps.embedder, rrf_k=s.rrf_k, candidates=s.retrieval_candidates,
                           reranker=Reranker(s.rerank_model), rerank_depth=s.rerank_depth)
-    return AskDeps(retriever, OllamaClient(s.local_model, s.ollama_url))
+    remote = None
+    if s.anthropic_api_key is not None:
+        remote = AnthropicClient(s.remote_model, api_key=s.anthropic_api_key.get_secret_value(),
+                                 effort=s.remote_effort, usd_per_mtok_in=s.remote_usd_per_mtok_in,
+                                 usd_per_mtok_out=s.remote_usd_per_mtok_out)
+    return AskDeps(retriever, OllamaClient(s.local_model, s.ollama_url), remote)
 
 
 def get_ask_deps() -> AskDeps:

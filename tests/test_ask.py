@@ -152,3 +152,129 @@ def test_ask_records_privacy_decision(retriever):
     assert r.local_only is True and r.privacy_reasons == ("user_local_only",)
     r = run(retriever, FakeLLM(good), question=Q + " email me at a@b.com")
     assert "pattern:email" in r.privacy_reasons
+
+
+# --- routing and escalation (Step 9) -------------------------------------------------
+
+OK = reply(("Yes.", [GOOD], "with thirty days notice"))
+BAD_QUOTE = reply(("Yes.", [GOOD], "the parties agree to arbitration"))
+
+
+def remote(rep=OK):
+    r = FakeLLM(rep)
+    r.model = "fake-remote"
+    return r
+
+
+def go(retriever, local, rem, question=Q, settings=None, **kw):
+    return ask(question, workspace_id="WSA", owner="user_a", retriever=retriever, llm=local,
+               settings=settings or get_settings(), remote_llm=rem, **kw)
+
+
+def test_simple_question_stays_local(retriever):
+    local, rem = FakeLLM(OK), remote()
+    r = go(retriever, local, rem)
+    assert (r.status, r.route, r.escalated, r.model) == ("answered", "local", False, "fake-llm")
+    assert rem.calls == [] and len(r.attempts) == 1 and r.route_reason
+
+
+def test_comparison_goes_remote_directly(retriever):
+    local, rem = FakeLLM(OK), remote()
+    r = go(retriever, local, rem, question="Compare: " + Q)
+    assert (r.status, r.route, r.model) == ("answered", "remote", "fake-remote")
+    assert local.calls == [] and rem.kwargs["max_tokens"] == get_settings().remote_answer_tokens
+
+
+def test_failed_verification_escalates_once(retriever):
+    local, rem = FakeLLM(BAD_QUOTE), remote()
+    r = go(retriever, local, rem)
+    assert (r.status, r.escalated, r.model) == ("answered", True, "fake-remote")
+    assert [a.kind for a in r.attempts] == ["local", "remote"] and r.attempts[0].reason == "verification_failed"
+    assert "escalated once" in r.escalation_note
+
+
+def test_invalid_output_escalates(retriever):
+    r = go(retriever, FakeLLM("not json"), remote())
+    assert r.escalated and r.status == "answered"
+
+
+def test_remote_failure_after_escalation_abstains(retriever):
+    r = go(retriever, FakeLLM(BAD_QUOTE), remote(BAD_QUOTE))
+    assert (r.status, r.reason) == ("abstained", "verification_failed") and len(r.attempts) == 2
+
+
+def test_failed_remote_route_does_not_fall_back_to_local(retriever):
+    local = FakeLLM(OK)
+    r = go(retriever, local, remote(BAD_QUOTE), question="Compare: " + Q)
+    assert r.status == "abstained" and local.calls == [] and len(r.attempts) == 1
+
+
+@pytest.mark.parametrize("rep", [reply(insufficient=True), reply()])
+def test_model_decline_is_not_escalated(retriever, rep):
+    rem = remote()
+    r = go(retriever, FakeLLM(rep), rem)
+    assert r.reason == "model_declined" and rem.calls == [] and not r.escalated
+
+
+def test_local_only_request_never_escalates(retriever):
+    rem = remote()
+    r = go(retriever, FakeLLM(BAD_QUOTE), rem, local_only=True)
+    assert r.status == "abstained" and rem.calls == [] and "local-only" in r.escalation_note
+
+
+def test_no_remote_configured(retriever):
+    r = go(retriever, FakeLLM(BAD_QUOTE), None, question="Compare: " + Q)
+    assert r.route == "local" and "no remote" in r.route_reason and "no remote" in r.escalation_note
+
+
+def test_insufficient_evidence_never_reaches_any_model(retriever):
+    local, rem = FakeLLM(OK), remote()
+    r = go(retriever, local, rem, question="zebra quantum velvet")
+    assert r.reason == "insufficient_evidence" and local.calls == rem.calls == []
+
+
+@pytest.fixture
+def mixed(store):
+    """A clean answer chunk plus a long, lower-ranked sensitive chunk that fits only the remote budget."""
+    secret = chunk("DS1_P001_C01", ws="WSA", owner="user_a",
+                   text="terminate agreement notice salary of the employee. " + "Confidential payroll detail. " * 120)
+    secret = secret.model_copy(update={"sensitive": True})
+    index(store, [chunk(GOOD, ws="WSA", owner="user_a",
+                        text="Either party may terminate the agreement with thirty days notice."), secret])
+    return Retriever(store, FakeEmbedder(), candidates=10, reranker=FakeReranker(), rerank_depth=10)
+
+
+SMALL_LOCAL = dict(local_num_ctx=1200, local_answer_tokens=200)
+
+
+def test_escalation_blocked_when_remote_context_would_be_sensitive(mixed):
+    settings = get_settings().model_copy(update=SMALL_LOCAL)
+    local, rem = FakeLLM(BAD_QUOTE), remote()
+    r = go(mixed, local, rem, settings=settings)
+    assert "DS1_P001_C01" not in r.attempts[0].context_chunk_ids        # did not fit locally
+    assert not r.escalated and rem.calls == [] and r.status == "abstained"
+    assert "sensitive" in r.escalation_note and r.local_only is True
+
+
+def test_remote_route_falls_back_to_local_when_remote_context_is_sensitive(mixed):
+    settings = get_settings().model_copy(update=SMALL_LOCAL)
+    local, rem = FakeLLM(OK), remote()
+    r = go(mixed, local, rem, question="Compare: " + Q, settings=settings)
+    assert r.route == "local" and rem.calls == [] and r.status == "answered"
+
+
+def test_remote_never_receives_a_sensitive_chunk(mixed):
+    """With a large local budget the sensitive chunk is in the local pack: whole request local."""
+    local, rem = FakeLLM(BAD_QUOTE), remote()
+    r = go(mixed, local, rem, question="Compare: " + Q)
+    assert r.route == "local" and "sensitive_chunk" in r.privacy_reasons
+    assert rem.calls == [] and not r.escalated
+
+
+def test_escalation_spans(retriever):
+    go(retriever, FakeLLM(BAD_QUOTE), remote())
+    with get_sessionmaker()() as s:
+        steps = [sp.step for sp in s.scalars(select(Span))]
+        esc = s.scalars(select(Span).where(Span.step == "escalation")).one()
+    assert {"route", "llm.local", "llm.remote", "escalation", "escalation.rebuild"} <= set(steps)
+    assert esc.attributes["reason"] == "verification_failed" and esc.attributes["allowed"] is True

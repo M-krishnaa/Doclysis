@@ -47,7 +47,7 @@ def main() -> int:
     for item, question in todo:
         t0 = time.perf_counter()
         r = ask(question, workspace_id=state["workspace_id"], owner="eval", retriever=deps.retriever,
-                llm=deps.llm, settings=settings)
+                llm=deps.llm, settings=settings, remote_llm=deps.remote)
         ms = (time.perf_counter() - t0) * 1000
         print(f"\n=== {item.id + ' ' if item else ''}{question}")
         if item:
@@ -55,6 +55,9 @@ def main() -> int:
         print(f"    {r.status}{' (' + r.reason + ')' if r.reason else ''}  {ms:.0f} ms  "
               f"prompt tokens est {r.prompt_tokens_estimated} / counted {r.prompt_tokens}  "
               f"answer tokens {r.completion_tokens}")
+        if r.route:
+            print(f"    route {r.route} ({r.route_reason}); model {r.model}; cost ${r.cost_usd:.5f}"
+                  + (f"; {r.escalation_note}" if r.escalation_note else ""))
         if r.message:
             print(f"    {r.message}")
         for c in r.claims:
@@ -66,6 +69,10 @@ def main() -> int:
 
     if len(rows) > 1:
         print("\n--- summary")
+        routed = Counter(x["r"].route for x in rows if x["r"].route)
+        print(f"routes: {dict(routed)}; escalated {sum(x['r'].escalated for x in rows)}; "
+              f"remote cost ${sum(x['r'].cost_usd for x in rows):.4f}"
+              + ("" if deps.remote else " (no remote model configured)"))
         answered = [x for x in rows if x["r"].status == "answered"]
         print(f"{len(rows)} questions: answered {len(answered)}, abstained "
               f"{len(rows) - len(answered)} ({', '.join(sorted({x['r'].reason for x in rows if x['r'].reason}))})")

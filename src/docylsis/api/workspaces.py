@@ -147,5 +147,5 @@ def ask_question(workspace_id: str, body: AskRequest, session: SessionDep, user:
     except service.WorkspaceNotFound:
         raise HTTPException(404, "workspace not found")
     result = ask(body.question, workspace_id=workspace_id, owner=user, retriever=deps.retriever, llm=deps.llm,
-                 settings=get_settings(), local_only=body.local_only)
+                 settings=get_settings(), local_only=body.local_only, remote_llm=deps.remote)
     return dataclasses.asdict(result)
