@@ -12,10 +12,11 @@ from typing import Annotated
 from fastapi import (APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException,
                      Response, UploadFile)
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from docylsis.config import get_settings
-from docylsis.db.models import Document
+from docylsis.db.models import Document, Workspace
 from docylsis.db.session import get_sessionmaker
 from docylsis.analysis.analyze import FIELDS, analyze
 from docylsis.generation.ask import AskDeps, ask, get_ask_deps
@@ -49,6 +50,25 @@ UserDep = Annotated[str, Depends(current_user)]
 def create_workspace(session: SessionDep, user: UserDep) -> dict:
     ws = service.create_workspace(session, user)
     return {"id": ws.id, "owner": ws.owner}
+
+
+@router.get("")
+def list_workspaces(session: SessionDep, user: UserDep) -> list[dict]:
+    """The caller's own workspaces, newest first; never anyone else's."""
+    rows = session.scalars(select(Workspace).where(Workspace.owner == user).order_by(Workspace.created_at.desc()))
+    return [{"id": w.id, "owner": w.owner} for w in rows]
+
+
+@router.get("/{workspace_id}/documents")
+def list_documents(workspace_id: str, session: SessionDep, user: UserDep) -> list[dict]:
+    """Documents of one of the caller's workspaces, by file name."""
+    try:
+        service.get_owned_workspace(session, user, workspace_id)
+    except service.WorkspaceNotFound:
+        raise HTTPException(404, "workspace not found")
+    rows = session.scalars(select(Document).where(Document.workspace_id == workspace_id).order_by(Document.filename))
+    return [{"document_id": d.id, "filename": d.filename, "version": d.version, "sensitive": d.sensitive,
+             "status": d.status} for d in rows]
 
 
 @router.post("/{workspace_id}/documents", status_code=201)

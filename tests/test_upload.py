@@ -219,3 +219,14 @@ def test_document_status_endpoint(client):
     assert other.status_code == 404
     missing = client.get(f"/workspaces/{ws}/documents/DOCNOPE", headers={"X-User": "user_a"})
     assert missing.status_code == 404
+
+
+def test_lists_show_only_the_callers_own(client):
+    """List endpoints used by the demo app: no other user's workspace or documents."""
+    ws_a, ws_b = make_workspace(client, "user_a"), make_workspace(client, "user_b")
+    doc = upload(client, ws_a).json()["document_id"]
+    mine = [w["id"] for w in client.get("/workspaces", headers={"X-User": "user_a"}).json()]
+    assert ws_a in mine and ws_b not in mine
+    docs = client.get(f"/workspaces/{ws_a}/documents", headers={"X-User": "user_a"}).json()
+    assert [d["document_id"] for d in docs] == [doc] and docs[0]["filename"] == "contract.pdf"
+    assert client.get(f"/workspaces/{ws_a}/documents", headers={"X-User": "user_b"}).status_code == 404
