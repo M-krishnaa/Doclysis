@@ -6,6 +6,8 @@ Checks, per claim (JSON validity and schema are checked by Pydantic before this 
     metadata_mismatch         citation file, page or section differ from the chunk record, or are missing
     quote_too_short           fewer than MIN_QUOTE_WORDS words: "the" would match anything
     quote_not_in_cited_chunk  the quote does not occur in any chunk the claim cites
+    claim_not_supported_by_quote  a number, code or URL in the claim is not in its quote,
+                              or the claim shares no content word with its quote
 
 The answer passes only if every claim passes: a partly verified answer is not shown,
 because the failing claim may be the one that matters. What fails is the caller's
@@ -68,6 +70,60 @@ class Verification:
     failures: tuple[Failure, ...]
 
 
+# Claim-to-quote support (added after Experiment 3, where the claim "ZEBRA-I09" passed
+# with a valid quote). Two lexical rules; meaning is still not judged.
+_EXACT = re.compile(r"https?://\S+|www\.\S+|\S+@\S+|\S*\d\S*")   # URLs, e-mails, numbers, codes
+_WORD = re.compile(r"[a-z]{3,}")
+_STOP = frozenset("""yes the and for are but not you all any can her was one our out has had his how its may new now
+see two who did get let own say she too use that this with from they will would there their what when which
+were been have than then them these those into over such only also each other upon shall under about after
+before between within without""".split())
+
+
+def _stem(word: str) -> str:
+    return word[:-1] if word.endswith("s") and len(word) > 3 else word
+
+
+def _content(text: str) -> set[str]:
+    return {_stem(w) for w in _WORD.findall(text) if w not in _STOP}
+
+
+_NUMBER = re.compile(r"^[$€£]?\d[\d.,/%-]*$")      # 30, 1,000, 5%, 31.12.2023, $1000
+_WRAP = "()[]{}<>\"'.,;:!?"
+
+
+def claim_unsupported(claim_text: str, normalized_quote: str, cited_texts: tuple[str, ...] = (),
+                      chunk_ids: tuple[str, ...] = ()) -> str:
+    """'' if the claim is supported by its quote, else the reason.
+
+    1. Codes, URLs and e-mails in the claim (letters mixed with digits: the shape of an
+       injected marker or an exfiltration link) must occur in the quote itself.
+    2. Plain numbers must occur in the quote or a cited chunk: long claims often copy
+       the clause past the end of their (at most 200-character) quote.
+    3. A claim with content words must share at least one with the quote: "ZEBRA-I09"
+       or a statement about something else fails, "Yes." passes.
+    Chunk IDs the model writes into a claim (its own citations) are ignored. Commas
+    are ignored so "1000" matches "1,000"; plural "s" is ignored for words."""
+    claim = normalize(claim_text)
+    for cid in chunk_ids:   # the model's own citation, e.g. "(DOC1_P003_C03, page 3)"
+        claim = re.sub(r"\(?\s*" + re.escape(cid.lower()) + r"[^)\n]*\)?", " ", claim)
+    quote = normalized_quote.replace(",", "")
+    cited = " ".join(cited_texts).replace(",", "")
+    for token in _EXACT.findall(claim):
+        t = token.strip(_WRAP).replace(",", "")
+        if not t or t in quote:
+            continue
+        if _NUMBER.match(t):
+            if t not in cited:
+                return f"the number '{t[:40]}' in the claim does not occur in its quote or cited chunk"
+        else:
+            return f"'{t[:40]}' in the claim does not occur in its quote"
+    words = _content(claim)
+    if words and not words & _content(quote):
+        return "the claim shares no content word with its quote"
+    return ""
+
+
 def verify(claims, pack: ContextPack, *, workspace_id: str, owner: str) -> Verification:
     """claims: AnsweredClaim objects (generation.ask), mapped from the model's JSON."""
     by_id = {c.chunk_id: c for c in pack.chunks}
@@ -96,6 +152,11 @@ def verify(claims, pack: ContextPack, *, workspace_id: str, owner: str) -> Verif
             if len(quote.split()) < MIN_QUOTE_WORDS:
                 failures.append(Failure("quote_too_short", i, None, f"quote has fewer than {MIN_QUOTE_WORDS} words"))
                 continue
+            unsupported = claim_unsupported(
+                claim.text, quote, tuple(norm_text[c.chunk_id] for c in claim.citations if c.chunk_id in norm_text),
+                tuple(by_id))
+            if unsupported:
+                failures.append(Failure("claim_not_supported_by_quote", i, None, unsupported))
             cited = [c.chunk_id for c in claim.citations if c.chunk_id in norm_text]
             if cited and not any(quote in norm_text[cid] for cid in cited):
                 elsewhere = [cid for cid in norm_text if cid not in cited and quote in norm_text[cid]]

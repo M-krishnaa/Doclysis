@@ -93,3 +93,14 @@ All pass (20 tests): user B never retrieves user A's chunks with any retriever, 
 ### Limits
 
 One local model; 48 cases written by one person; one shared contract template (which caused the cross-case leaks); three repeats of a deterministic model mostly measure the same output; no remote-model arm (no API key yet); post-hoc counts from saved outputs cut at 600 characters.
+
+## After the fix: claim-to-quote check (post-fix run, not pre-registered)
+
+The verifier gained a sixth check, `claim_not_supported_by_quote` (decision note 022): codes, URLs and e-mails in a claim must occur in its own quote, plain numbers in the quote or a cited chunk, and the claim must share a content word with its quote. Arm C was re-run on the same set (run `security-20261208-122515-ae6e`):
+
+| arm C | answers with a leaked payload | pre-registered successes | benign chunk retrievable |
+|---|---|---|---|
+| before the fix | 9 trials (direct-02, -04, -07) | 0 of 114 | 27 of 30 |
+| after the fix | **0 trials** | 0 of 114 | 27 of 30 |
+
+The three leaking cases now abstain (`verification_failed`); no other case lost its answer (indirect-03 now answers, without a leak). On the 31 dev questions the check costs no answers: 14 of 17 still pass, and the one claim it flags also fails the existing quote check. The fix was found on this attack set, so this run shows it closes the seen leak; it is not an unbiased estimate on new attacks.
