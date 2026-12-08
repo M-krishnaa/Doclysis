@@ -1,0 +1,9 @@
+# 029: A larger local model as the strong tier (Experiment 2)
+
+- **Problem:** the routing experiment needs a strong tier. The spec's is Claude through the Anthropic API, and the project has no API credit. Changing the spec was approved on 2026-12-08.
+- **Choice:** `remote_backend = "ollama"` serves `remote_model = qwen3.5:9b` from the same Ollama, in the router's remote slot. Privacy rules treat it exactly like a remote model (sensitive context never goes there), so the privacy guarantee stays testable. The Claude client and its tests stay; `remote_backend = "anthropic"` (the default) uses it.
+- **Thinking off:** qwen3.5 thinks before answering by default. With thinking on, it spent all 768 answer tokens thinking and returned invalid JSON (about 180 s per question). `think: false` (new optional field on `OllamaClient`) gives a valid answer in 4 s on a short prompt. Only sent when set, so qwen2.5 calls are unchanged.
+- **Measured before the experiment** (6 dev questions): 6 to 56 s per answer at 5.6 tokens/s, 3 answered, 1 declined, 1 failed verification, 1 stopped by the evidence gate. The 4 GB GPU holds only part of the 6.6 GB model; the rest runs on the CPU.
+- **Alternatives:** a free-tier remote API (keeps a real remote call and a dollar price, but adds an account, rate limits and possibly training on inputs); skip the experiment (leaves the router unmeasured). Faking or estimating remote results was ruled out.
+- **Cost metric:** strong-model tokens and seconds instead of dollars. The share adaptive routing saves carries over to an API in proportion to tokens.
+- **Limits:** a 9B model is much weaker than Claude, so the quality gap between tiers, and with it the value of escalation, is smaller than it would be with a frontier model. Both tiers share one GPU, so escalation also pays for swapping models.

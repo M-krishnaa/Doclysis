@@ -44,14 +44,18 @@ class OllamaClient:
     grammar-constrained decode once held a call for 37 minutes (Step 11). Closing the
     connection makes Ollama stop generating."""
 
-    def __init__(self, model: str, url: str = "http://127.0.0.1:11434", deadline: float = 120.0):
+    def __init__(self, model: str, url: str = "http://127.0.0.1:11434", deadline: float = 120.0,
+                 think: bool | None = None):
         self.model = model
         self.url = url.rstrip("/")
         self.deadline = deadline
+        self.think = think
 
     def complete(self, messages: list[dict], *, schema: dict, num_ctx: int, max_tokens: int) -> LLMResult:
         body = {"model": self.model, "messages": messages, "stream": True, "format": schema,
                 "options": {"num_ctx": num_ctx, "num_predict": max_tokens, "temperature": 0, "seed": 0}}
+        if self.think is not None:   # thinking models (qwen3.5) spend the token budget thinking unless told not to
+            body["think"] = self.think
         req = urllib.request.Request(f"{self.url}/api/chat", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         stop_at = time.monotonic() + self.deadline
@@ -141,7 +145,7 @@ class AnthropicClient:
         except a.RateLimitError as e:
             raise LLMError("anthropic: rate limited after retries") from e
         except a.APIStatusError as e:
-            raise LLMError(f"anthropic {e.status_code}: {type(e).__name__}") from e
+            raise LLMError(f"anthropic {e.status_code}: {type(e).__name__}: {str(e.message)[:200]}") from e
         except a.APIConnectionError as e:
             raise LLMError(f"anthropic unreachable: {type(e).__name__}") from e
         text = next((b.text for b in resp.content if b.type == "text"), "")

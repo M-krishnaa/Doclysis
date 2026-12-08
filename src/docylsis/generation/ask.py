@@ -244,7 +244,7 @@ def ask(question: str, *, workspace_id: str, owner: str, retriever: Retriever, l
                                    max_chunks=settings.context_max_chunks, delimit=settings.delimit_sources)
         privacy = decide_privacy(question, local_pack, user_local_only=local_only)
         rd = route(question, hits, local_pack, privacy, remote_available=remote_llm is not None,
-                   doc_score=settings.router_doc_score)
+                   doc_score=settings.router_doc_score, force_remote=settings.force_remote)
         result = AskResult("abstained", "", "", decision, local_only=privacy.local_only,
                            privacy_reasons=privacy.reasons, route=rd.route, route_reason=rd.reason)
 
@@ -339,7 +339,9 @@ def default_ask_deps() -> AskDeps:
     retriever = Retriever(deps.store, deps.embedder, rrf_k=s.rrf_k, candidates=s.retrieval_candidates,
                           reranker=Reranker(s.rerank_model), rerank_depth=s.rerank_depth)
     remote = None
-    if s.anthropic_api_key is not None:
+    if s.remote_backend == "ollama":
+        remote = OllamaClient(s.remote_model, s.ollama_url, deadline=s.remote_deadline, think=False)
+    elif s.anthropic_api_key is not None:
         remote = AnthropicClient(s.remote_model, api_key=s.anthropic_api_key.get_secret_value(),
                                  effort=s.remote_effort, usd_per_mtok_in=s.remote_usd_per_mtok_in,
                                  usd_per_mtok_out=s.remote_usd_per_mtok_out)

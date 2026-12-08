@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -85,6 +86,14 @@ class Settings(BaseSettings):
     remote_effort: str = "low"
     remote_usd_per_mtok_in: float = 0.10
     remote_usd_per_mtok_out: float = 0.50
+    # Strong tier without API credit (decision note 029): "ollama" serves remote_model
+    # (e.g. qwen3.5:9b, thinking off) from the local Ollama in the router's remote slot.
+    # Privacy rules treat it exactly like a remote model, so they stay testable.
+    remote_backend: Literal["anthropic", "ollama"] = "anthropic"
+    remote_deadline: float = 300.0   # ollama backend: whole-call limit (a 9B model runs partly on CPU)
+    # Experiment switch (Experiment 2): send every question to the strong tier unless
+    # privacy keeps it local. Never on outside experiments.
+    force_remote: bool = False
     # Router (Step 9): a document counts as "involved" when one of its context chunks
     # has at least this reranker score. Tuned on dev (note 024).
     router_doc_score: float = 3.0

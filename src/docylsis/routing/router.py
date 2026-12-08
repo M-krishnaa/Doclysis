@@ -2,6 +2,7 @@
 
     1. privacy says local-only (sensitive chunk, user toggle, pattern)  -> local
     2. no remote model configured                                       -> local
+    (experiment switch force_remote: every other question               -> remote)
     3. comparison or multi-step wording in the question                 -> remote
     4. several documents strongly involved                              -> remote
     5. otherwise (a straightforward factual question)                   -> local
@@ -47,7 +48,7 @@ def strong_documents(hits: list[Hit], pack: ContextPack, doc_score: float) -> li
 
 
 def route(question: str, hits: list[Hit], pack: ContextPack, privacy: PrivacyDecision, *,
-          remote_available: bool, doc_score: float) -> RouteDecision:
+          remote_available: bool, doc_score: float, force_remote: bool = False) -> RouteDecision:
     comparison = _matches(question, COMPARISON_WORDS)
     multistep = _matches(question, MULTISTEP_WORDS)
     docs = strong_documents(hits, pack, doc_score)
@@ -58,6 +59,8 @@ def route(question: str, hits: list[Hit], pack: ContextPack, privacy: PrivacyDec
             d = RouteDecision("local", "kept local for privacy: " + ", ".join(privacy.reasons), "privacy", features)
         elif not remote_available:
             d = RouteDecision("local", "no remote model is configured", "no_remote", features)
+        elif force_remote:
+            d = RouteDecision("remote", "experiment arm: every question goes to the strong model", "forced", features)
         elif comparison:
             d = RouteDecision("remote", f"comparison wording ({', '.join(comparison)})", "comparison", features)
         elif multistep:

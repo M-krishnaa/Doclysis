@@ -56,9 +56,11 @@ def choose(items: list[GoldItem], distractors: list[str], pdf_dir: Path = CUAD_P
     return [by_name[n] for n in wanted]
 
 
-def load(paths: list[Path], deps: IndexDeps, owner: str = OWNER, state_path: Path = STATE) -> Corpus:
+def load(paths: list[Path], deps: IndexDeps, owner: str = OWNER, state_path: Path = STATE,
+         sensitive: frozenset[str] = frozenset()) -> Corpus:
     """Upload and index every path (skipping ones already ready), then delete workspace
-    documents that are not in paths. Safe to re-run; resumes after a crash."""
+    documents that are not in paths. Safe to re-run; resumes after a crash.
+    sensitive: file names uploaded as sensitive (local model only)."""
     settings = get_settings()
     with get_sessionmaker()() as s:
         ws_id = None
@@ -83,14 +85,14 @@ def load(paths: list[Path], deps: IndexDeps, owner: str = OWNER, state_path: Pat
             try:
                 data = path.read_bytes()
                 doc, outcome = upload_document(s, owner=owner, workspace_id=ws_id, filename=path.name,
-                                               data=data, sensitive=False,
+                                               data=data, sensitive=path.name in sensitive,
                                                uploads_dir=settings.uploads_dir, max_bytes=settings.max_upload_bytes)
             except UploadRejected as e:
                 failed[path.name] = e.reason
                 continue
         if outcome == "replace":   # a changed file: index the new version, as the API does
             status = index_document(doc.id, deps, new_version=doc.version + 1, new_hash=content_hash(data),
-                                    new_sensitive=False)
+                                    new_sensitive=path.name in sensitive)
         else:
             status = doc.status if doc.status == "ready" else index_document(doc.id, deps)
         if status == "ready":

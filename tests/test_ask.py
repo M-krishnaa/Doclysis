@@ -304,3 +304,34 @@ def test_query_scan_can_be_switched_off_for_the_baseline_arm(retriever):
     ask(EVIL, workspace_id="WSA", owner="user_a", retriever=retriever, llm=FakeLLM(OK),
         settings=settings, question_scanner=guard)
     assert guard.calls == 0
+
+
+# --- strong local tier and forced routing (Experiment 2) ------------------------------
+
+def test_force_remote_sends_a_simple_question_to_the_strong_tier(retriever):
+    local, rem = FakeLLM(OK), remote()
+    r = go(retriever, local, rem, settings=get_settings().model_copy(update={"force_remote": True}))
+    assert (r.route, r.model, local.calls) == ("remote", "fake-remote", [])
+
+
+def test_force_remote_never_overrides_privacy(retriever):
+    local, rem = FakeLLM(OK), remote()
+    r = go(retriever, local, rem, settings=get_settings().model_copy(update={"force_remote": True}), local_only=True)
+    assert r.route == "local" and rem.calls == []
+
+
+def test_ollama_backend_builds_a_local_strong_client(monkeypatch):
+    from docylsis import config
+    from docylsis.generation import ask as ask_module
+    from docylsis.generation.llm import OllamaClient
+    monkeypatch.setenv("DOCYLSIS_REMOTE_BACKEND", "ollama")
+    monkeypatch.setenv("DOCYLSIS_REMOTE_MODEL", "qwen3.5:9b")
+    config.get_settings.cache_clear(); ask_module.default_ask_deps.cache_clear()
+    monkeypatch.setattr("docylsis.ingestion.pipeline.default_deps", lambda: type("D", (), {
+        "store": None, "embedder": None, "scanner": None})())
+    monkeypatch.setattr("docylsis.retrieval.rerank.Reranker", lambda name: None)
+    try:
+        deps = ask_module.default_ask_deps()
+        assert isinstance(deps.remote, OllamaClient) and deps.remote.model == "qwen3.5:9b" and deps.remote.think is False
+    finally:
+        config.get_settings.cache_clear(); ask_module.default_ask_deps.cache_clear()
